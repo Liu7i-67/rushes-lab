@@ -14,6 +14,12 @@
 /// 原生任务(验收修正 P2-2),失败收尾 abort + 清会话临时目录(P2-3)。
 /// 协议钉子全部保留:显式 Content-Length、partRanges、_readExact、
 /// 片间取消检查、UploadAmbiguousException、catch 尽力 abort。
+///
+/// feat/ios-upload-retry:create/sign/complete/abort 四个网络调用点接入
+/// [withTransientRetry](iOS 挂起回前台 connectionTimeout 误判失败修复):
+/// 仅「请求必未达」的瞬态连接错误重试,状态码分支/进度回调时机/协议钉子
+/// 一律不动;complete 仍守 §4.1(connectionError/receiveTimeout →
+/// UploadAmbiguousException 禁自动重传)。
 library;
 
 import 'dart:io';
@@ -25,6 +31,7 @@ import 'package:flutter/foundation.dart';
 import '../../models/models.dart';
 import '../transfers/part_put_channel.dart';
 import 'ms_api.dart';
+import 'transient_retry.dart';
 
 /// 预签窗口深度 K(D3):batch 通道一次预签并入队 K 片。4×16MB=64MB 窗口
 /// 在分片预签 TTL(7200s,F8)内无过期风险;挂起期间窗口内分片传输不依赖
@@ -65,6 +72,11 @@ class AssetsUploadApi {
 
   final MsApi _api;
 
+  /// 瞬态重试退避等待([withTransientRetry] 注入点):生产默认 Future.delayed
+  /// (1s/2s);单测置零等待 stub,避免真实退避拖慢用例。
+  @visibleForTesting
+  Future<void> Function(Duration) sleep = (d) => Future<void>.delayed(d);
+
   /// 上传 [bytes] 为 [filename](livp 建议 content_type application/zip)。
   /// onPartsDone(completed, total) 供进度展示。失败时尽力 abort 半成品。
   /// B3:小包(livp)专用;cancelToken 取消=dio abort,清理/abort 不挂 token 照发。
@@ -80,21 +92,13 @@ class AssetsUploadApi {
     void Function(String uploadId, String bucket, String key)? onSessionCreated,
     @visibleForTesting PartPutChannel? channel,
   }) async {
-    final create = await _api.http.post(
-      '/api/v1/assets/uploads',
-      data: {
-        'folder_id': folderId,
-        'filename': filename,
-        'content_type': contentType,
-        'size_bytes': bytes.length,
-      },
+    final (:uploadId, :bucket, :key) = await _createSession(
+      folderId: folderId,
+      filename: filename,
+      contentType: contentType,
+      sizeBytes: bytes.length,
       cancelToken: cancelToken,
     );
-    if (create.statusCode != 200) throw _api.err(create, '创建上传失败');
-    final c = create.data as Map<String, dynamic>;
-    final uploadId = c['upload_id'] as String;
-    final key = c['key'] as String;
-    final bucket = c['bucket'] as String;
     onSessionCreated?.call(uploadId, bucket, key);
 
     final ch = _resolveChannel(channel);
@@ -176,21 +180,13 @@ class AssetsUploadApi {
   }) async {
     final f = File(path);
     final size = await f.length();
-    final create = await _api.http.post(
-      '/api/v1/assets/uploads',
-      data: {
-        'folder_id': folderId,
-        'filename': filename,
-        'content_type': contentType,
-        'size_bytes': size,
-      },
+    final (:uploadId, :bucket, :key) = await _createSession(
+      folderId: folderId,
+      filename: filename,
+      contentType: contentType,
+      sizeBytes: size,
       cancelToken: cancelToken,
     );
-    if (create.statusCode != 200) throw _api.err(create, '创建上传失败');
-    final c = create.data as Map<String, dynamic>;
-    final uploadId = c['upload_id'] as String;
-    final key = c['key'] as String;
-    final bucket = c['bucket'] as String;
     onSessionCreated?.call(uploadId, bucket, key);
 
     final ch = _resolveChannel(channel);
@@ -247,11 +243,16 @@ class AssetsUploadApi {
   /// feat/ios-bg-upload 包 D 进程恢复路径对「进程中断且已有 uploadId」的
   /// 任务也会调用)。不挂 cancelToken(取消场景下仍要发出),失败静默——
   /// complete 实际已达后端时 abort 是无害空操作。
+  /// 重试:retryMayHaveArrived=true——尽力清理,连接类错误重试降低孤儿分片。
   Future<void> abortUpload(String uploadId, String bucket, String key) async {
     try {
-      await _api.http.delete(
-        '/api/v1/assets/uploads/$uploadId',
-        queryParameters: {'bucket': bucket, 'key': key},
+      await withTransientRetry(
+        () => _api.http.delete(
+          '/api/v1/assets/uploads/$uploadId',
+          queryParameters: {'bucket': bucket, 'key': key},
+        ),
+        retryMayHaveArrived: true,
+        sleep: sleep,
       );
     } catch (_) {}
   }
@@ -260,7 +261,44 @@ class AssetsUploadApi {
   PartPutChannel _resolveChannel(PartPutChannel? injected) =>
       injected ?? createPartPutChannel(presignedHttp: _api.presignedHttp);
 
+  /// create 公共块([uploadBytes]/[uploadFile] 合并,组件化减重):POST
+  /// /api/v1/assets/uploads + 200 校验 + 解析三元组 (uploadId, bucket, key)。
+  /// 重试:retryMayHaveArrived=true——connectionError 时首 session 可能已建,
+  /// 重试净收益(孤儿会话在不重试时同样存在:响应丢失时 uploadId 未知无法
+  /// abort);connectionTimeout(请求必未达)必重试。
+  Future<({String uploadId, String bucket, String key})> _createSession({
+    required String folderId,
+    required String filename,
+    required String contentType,
+    required int sizeBytes,
+    CancelToken? cancelToken,
+  }) async {
+    final create = await withTransientRetry(
+      () => _api.http.post(
+        '/api/v1/assets/uploads',
+        data: {
+          'folder_id': folderId,
+          'filename': filename,
+          'content_type': contentType,
+          'size_bytes': sizeBytes,
+        },
+        cancelToken: cancelToken,
+      ),
+      retryMayHaveArrived: true,
+      sleep: sleep,
+      cancelToken: cancelToken,
+    );
+    if (create.statusCode != 200) throw _api.err(create, '创建上传失败');
+    final c = create.data as Map<String, dynamic>;
+    return (
+      uploadId: c['upload_id'] as String,
+      bucket: c['bucket'] as String,
+      key: c['key'] as String,
+    );
+  }
+
   /// 分片签名 GET(sign → url),失败透传 [_api.err] 中文兜底。
+  /// 重试:retryMayHaveArrived=true——无状态 GET,任何连接类错误重试都安全。
   Future<String> _signPart(
     String uploadId,
     int n,
@@ -268,9 +306,14 @@ class AssetsUploadApi {
     String key,
     CancelToken? cancelToken,
   ) async {
-    final sign = await _api.http.get(
-      '/api/v1/assets/uploads/$uploadId/parts/$n',
-      queryParameters: {'bucket': bucket, 'key': key},
+    final sign = await withTransientRetry(
+      () => _api.http.get(
+        '/api/v1/assets/uploads/$uploadId/parts/$n',
+        queryParameters: {'bucket': bucket, 'key': key},
+        cancelToken: cancelToken,
+      ),
+      retryMayHaveArrived: true,
+      sleep: sleep,
       cancelToken: cancelToken,
     );
     if (sign.statusCode != 200) throw _api.err(sign, '分片签名失败');
@@ -279,6 +322,10 @@ class AssetsUploadApi {
 
   /// complete 步骤(两轨共用):含响应丢失分类([UploadAmbiguousException])
   /// 与 4xx detail 透传,语义与拆分前逐行一致。
+  /// 重试:retryMayHaveArrived=false → 仅 connectionTimeout(连接未建立、
+  /// 请求必未达)可重试;connectionError/receiveTimeout 仍走既有
+  /// completeResponseLost → UploadAmbiguousException 禁自动重传(§4.1 不回退,
+  /// 异常在本方法内转换,重试层见非 DioException 直接上抛)。
   Future<Asset> _completeSession({
     required String folderId,
     required String uploadId,
@@ -289,15 +336,20 @@ class AssetsUploadApi {
   }) async {
     Response<dynamic> done;
     try {
-      done = await _api.http.post(
-        '/api/v1/assets/uploads/$uploadId/complete',
-        data: {
-          'upload_id': uploadId,
-          'folder_id': folderId,
-          'bucket': bucket,
-          'key': key,
-          'parts': parts,
-        },
+      done = await withTransientRetry(
+        () => _api.http.post(
+          '/api/v1/assets/uploads/$uploadId/complete',
+          data: {
+            'upload_id': uploadId,
+            'folder_id': folderId,
+            'bucket': bucket,
+            'key': key,
+            'parts': parts,
+          },
+          cancelToken: cancelToken,
+        ),
+        retryMayHaveArrived: false,
+        sleep: sleep,
         cancelToken: cancelToken,
       );
     } on DioException catch (e) {

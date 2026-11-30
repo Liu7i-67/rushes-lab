@@ -10,6 +10,8 @@
 /// - 片间取消检查(窗口边界取消即停 + 尽力 abort);
 /// - uploadBytes(livp 小包轨)batch 同口径;
 /// - abortUpload 公开契约(恢复中断接线用)。
+/// 瞬态重试接入(create/sign/complete/abort 回归)拆至同目录
+/// assets_upload_retry_test.dart(单文件 ≤500 行)。
 /// create/sign/complete/abort 经本地 HttpServer 挡网(同 upload_file_test
 /// 先例);分片 PUT 由 fake 通道拦下,不触真实网络与平台通道。
 library;
