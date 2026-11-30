@@ -1,6 +1,8 @@
 /// 安卓实况图(Motion Photo)下载编排(2026-11-02 方案 §5.4,步骤号即文档步骤):
 /// 独立于 D1 矩阵(「单产物多级降级链」形状不同,planSaveRoutes 不动,回滚面最小)。
-/// -1 小米机型分流(composer:null→照旧 flm/false→fallbackLegacyDownload D1 双落盘/true→SDK 通道合成)→ 0/1 大小/空间闸门(不过→D1 回落 runLegacyDownloadJob,不经 runDownloadJob 顶部
+/// -1 小米机型分流(composer:null→照旧 flm/false→fallbackLegacyDownload D1 双落盘/true→SDK 通道合成)→
+/// -1.5 oplus 分流(composer:null=非 realme/非 Android/probe 异常→照旧 flm;true=realme 专用纯 Dart 合成器,2026-11-30 方案)→
+/// 0/1 大小/空间闸门(不过→D1 回落 runLegacyDownloadJob,不经 runDownloadJob 顶部
 /// motion 分流防 capable 机重入死循环)→ 2 下载原始档(进度映射 [0,0.95];fetch 网络
 /// 异常=任务失败外溢,残缺临时不进 D1)→ 3 解包分诊(jpg+mp4 快路径 / heic/mov/png
 /// 补抓 variant=unpacked(仅 404 走 D1,motion_photo_refetch.dart 拆件)/ 无视频或
@@ -24,6 +26,7 @@ import 'downloads.dart' show DownloadIo;
 import 'legacy_download.dart' show fallbackLegacyDownload, finishDownloadSave;
 import 'livp.dart' show LivpService;
 import 'media_save.dart';
+import 'motion_photo_oplus.dart' show OplusComposer, defaultOplusComposer;
 import 'motion_photo_refetch.dart'
     show
         RefetchArtifacts,
@@ -31,6 +34,8 @@ import 'motion_photo_refetch.dart'
         motionExtOf,
         motionFirstSegmentProgress,
         refetchUnpackedInputs;
+import 'motion_photo_save_gallery.dart'
+    show defaultEnsureGalleryPermission, defaultSaveMotionImage;
 import 'motion_photo_verify.dart';
 import 'motion_photo_xiaomi.dart';
 import 'notifier.dart';
@@ -55,22 +60,6 @@ MotionPhotoGenerator defaultMotionPhotoGenerator() {
           as String;
 }
 
-/// 相册权限前置(_ensureGalleryPermission 同款显式复刻——成功路径不走 runSavePlan/gallerySaver,权限链不会自动继承);查询异常按未授权 → D1。
-Future<bool> defaultEnsureGalleryPermission() async {
-  try {
-    final state = await PhotoManager.requestPermissionExtend();
-    AppLog.info('motion', '相册权限 state=$state');
-    return state.isAuth;
-  } catch (e) {
-    AppLog.error('motion', '相册权限查询失败,按未授权处理', e);
-    return false;
-  }
-}
-
-/// 入相册(photo_manager saveImageWithPath,与 D1 静图路同一 API)。
-Future<AssetEntity?> defaultSaveMotionImage(String path, String title) =>
-    PhotoManager.editor.saveImageWithPath(path, title: title);
-
 /// 安卓实况图下载编排(livp 资产;link 的 variant 缺省=原始档;注入参缺省=真实实现,测试注入假件零平台通道)。
 Future<void> runMotionPhotoDownload({
   required Asset asset,
@@ -79,6 +68,7 @@ Future<void> runMotionPhotoDownload({
   required DownloadIo io,
   MotionPhotoGenerator? generate,
   XiaomiComposer? xiaomiComposer,
+  OplusComposer? oplusComposer,
   Future<bool> Function()? ensureGalleryPermission,
   Future<AssetEntity?> Function(String path, String title)? saveImage,
 }) async {
@@ -87,8 +77,14 @@ Future<void> runMotionPhotoDownload({
   if (xiaomi != null && !xiaomi.supported) {
     return fallbackLegacyDownload(asset, onProgress, token, io);
   }
+  // ── 步骤 -1.5:oplus 分流(null=非 realme/非 Android/probe 异常→照旧 flm;true=realme 纯 Dart 合成器)──
+  final oplus = await (oplusComposer ?? defaultOplusComposer())();
+  // 生成器选择链(显式优先级 xiaomi > oplus > 注入 > flm,D8)
   final doGenerate =
-      xiaomi?.generate ?? generate ?? defaultMotionPhotoGenerator();
+      xiaomi?.generate ??
+      oplus?.generate ??
+      generate ??
+      defaultMotionPhotoGenerator();
   final ensurePerm = ensureGalleryPermission ?? defaultEnsureGalleryPermission;
   final doSaveImage = saveImage ?? defaultSaveMotionImage;
   final total = asset.sizeBytes.toInt();

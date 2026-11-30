@@ -13,6 +13,9 @@
 /// 小米 composer 分流(2026-11-16 方案 §6 第二段:步骤 -1 null→flm 回归锚 /
 /// supported=false→D1 双落盘 / supported=true→假产物入相册 / oracle=false→
 /// D1 / 顺序钉:oracle 先于字节三段,T3 矛盾信号标记)。
+/// oplus 分流(2026-11-30 方案 §9-6:realme 桩→oplus generate 被调入相册 /
+/// null 桩→flm 回归锚 / generate 抛→D1(catch 文案不回归)/ 产物字节校验
+/// 不过→D1(realme 支路无 T3 标记)/ xiaomi+oplus 双注入→xiaomi 胜出(D8))。
 library;
 
 import 'dart:convert';
@@ -26,6 +29,7 @@ import 'package:ms_app/core/api/ms_api.dart' show ApiException;
 import 'package:ms_app/models/models.dart';
 import 'package:ms_app/services/downloads.dart';
 import 'package:ms_app/services/media_save.dart';
+import 'package:ms_app/services/motion_photo_oplus.dart' show OplusComposer;
 import 'package:ms_app/services/motion_photo_save.dart';
 import 'package:ms_app/services/motion_photo_xiaomi.dart' show XiaomiComposer;
 
@@ -257,6 +261,18 @@ XiaomiComposer xiaomiSupported({
 }) =>
     () async => (supported: true, generate: gen, verifyProduct: verify);
 
+/// supported=true 的 oplus composer 假件(§5.3 步骤 -1.5 注入缝,2026-11-30
+/// 方案 §9-6):generate 显式注入(realme 无需 SDK oracle,编排层字节三段校验
+/// 自动兜底),编排层选择链第二位优先于 flm 注入参。
+OplusComposer oplusSupported({
+  required Future<String> Function({
+    required String imagePath,
+    required String videoPath,
+  })
+  gen,
+}) =>
+    () async => (supported: true, generate: gen);
+
 void main() {
   late FakeIo io;
   late FakeSavers savers;
@@ -266,30 +282,35 @@ void main() {
   Object? saveImageError;
   late FakeGenerate generate;
 
-  Future<void> run({Asset? withAsset, XiaomiComposer? xiaomiComposer}) =>
-      runMotionPhotoDownload(
-        asset:
-            withAsset ??
-            _asset('IMG_0001.livp', size: 1000, ct: 'application/zip'),
-        onProgress: progress.add,
-        token: CancelToken(),
-        io: io.bundle(savers),
-        generate: ({required imagePath, required videoPath}) => generate.call(
-          imagePath: imagePath,
-          videoPath: videoPath,
-          root: io._root,
-        ),
-        // 步骤 -1 桩:null=非 xiaomi(不依赖宿主平台门巧合,Windows/Android
-        // 宿主断言一致);经 runDownloadJob 的「回落不重入」用例无此参数,
-        // 依赖缺省 probe fail-safe 兜底(见该用例)。
-        xiaomiComposer: xiaomiComposer ?? () async => null,
-        ensureGalleryPermission: () async => granted,
-        saveImage: (path, title) async {
-          if (saveImageError != null) throw saveImageError!;
-          saved.add((path, title));
-          return null;
-        },
-      );
+  Future<void> run({
+    Asset? withAsset,
+    XiaomiComposer? xiaomiComposer,
+    OplusComposer? oplusComposer,
+  }) => runMotionPhotoDownload(
+    asset:
+        withAsset ?? _asset('IMG_0001.livp', size: 1000, ct: 'application/zip'),
+    onProgress: progress.add,
+    token: CancelToken(),
+    io: io.bundle(savers),
+    generate: ({required imagePath, required videoPath}) => generate.call(
+      imagePath: imagePath,
+      videoPath: videoPath,
+      root: io._root,
+    ),
+    // 步骤 -1 桩:null=非 xiaomi(不依赖宿主平台门巧合,Windows/Android
+    // 宿主断言一致);经 runDownloadJob 的「回落不重入」用例无此参数,
+    // 依赖缺省 probe fail-safe 兜底(见该用例)。
+    xiaomiComposer: xiaomiComposer ?? () async => null,
+    // 步骤 -1.5 桩:null=非 realme(2026-11-30 方案:直接调用点统一显式
+    // 注入,防 PC 宿主真触平台通道;经 runDownloadJob 的用例同上靠 probe 兜底)。
+    oplusComposer: oplusComposer ?? () async => null,
+    ensureGalleryPermission: () async => granted,
+    saveImage: (path, title) async {
+      if (saveImageError != null) throw saveImageError!;
+      saved.add((path, title));
+      return null;
+    },
+  );
 
   setUp(() async {
     io = FakeIo(
@@ -771,6 +792,154 @@ void main() {
       );
       expect(saved, isEmpty, reason: '可疑产物不落盘');
       expect(savers.downloadsCalls, hasLength(1), reason: 'D1 收尾发生');
+    });
+  });
+
+  group('oplus 分流(步骤 -1.5,2026-11-30 方案 §9-6)', () {
+    test('realme 桩(supported=true)→ oplus generate 被调、flm 位零调用、'
+        'saveImage 收到产物路径,finishOk 文案不变', () async {
+      String? fakeProduct;
+      final oplusFake = FakeGenerate();
+      await run(
+        oplusComposer: oplusSupported(
+          gen: ({required String imagePath, required String videoPath}) async {
+            fakeProduct = await oplusFake.call(
+              imagePath: imagePath,
+              videoPath: videoPath,
+              root: io._root,
+            );
+            return fakeProduct!;
+          },
+        ),
+      );
+      expect(
+        oplusFake.calls,
+        hasLength(1),
+        reason: 'oplus 假 generate 恰一次(realme 支路命中选择链第二位)',
+      );
+      expect(
+        generate.calls,
+        isEmpty,
+        reason: 'oplus?.generate 优先于 flm 注入位,flm 假件零调用',
+      );
+      expect(
+        saved.single.$1,
+        fakeProduct,
+        reason: 'saveImageWithPath 收到 oplus.generate 产物路径',
+      );
+      expect(saved.single.$2, 'IMG_0001.jpg', reason: 'title 基名 .jpg 结尾不变');
+      expect(io.toasts.single, contains('实况图已存入相册'), reason: 'finishOk 文案不变');
+      expect(savers.galleryCalls, isEmpty, reason: '成功路径不走 runSavePlan');
+      expect(savers.downloadsCalls, isEmpty, reason: '成功路径不写 Downloads');
+    });
+
+    test('null 桩(非 realme)→ flm 缺省生成器回归锚:注入 flm 位假件被调,'
+        '行为与既有快路径用例一致', () async {
+      await run(); // run 缺省注入 oplusComposer: () async => null
+      expect(generate.calls, hasLength(1), reason: 'null → 一切照旧 flm 缺省');
+      expect(saved.single.$2, 'IMG_0001.jpg');
+      expect(io.toasts.single, contains('实况图已存入相册'));
+    });
+
+    test('oplus generate 抛异常 → D1 收尾(既有 catch 文案「flm 合成异常」不回归)', () async {
+      final (lines, restore) = captureLogs();
+      addTearDown(restore);
+      final oplusFake = FakeGenerate(boom: true);
+      await run(
+        oplusComposer: oplusSupported(
+          gen: ({required String imagePath, required String videoPath}) =>
+              oplusFake.call(
+                imagePath: imagePath,
+                videoPath: videoPath,
+                root: io._root,
+              ),
+        ),
+      );
+      final d1Lines = lines.where((l) => l.contains('降级 D1')).toList();
+      expect(d1Lines, hasLength(1), reason: 'D1 收尾恰一次');
+      expect(
+        d1Lines.single,
+        contains('flm 合成异常'),
+        reason: '既有 catch 文案不回归(oplus 前缀在 reason/日志可分诊,文案不改)',
+      );
+      expect(generate.calls, isEmpty, reason: 'oplus 支路不触 flm 注入位');
+      expect(saved, isEmpty, reason: '无产物入相册');
+      expect(savers.galleryCalls, [
+        GalleryAction.saveLivpPair,
+      ], reason: 'D1 收尾:runSavePlan 解包双存');
+      expect(
+        savers.downloadsCalls,
+        hasLength(1),
+        reason: 'D1 收尾:原档写 Downloads',
+      );
+    });
+
+    test(
+      'oplus 产物字节校验不过(截断字节)→ D1(realme 支路 xiaomiOracle=null,无 T3 标记)',
+      () async {
+        final (lines, restore) = captureLogs();
+        addTearDown(restore);
+        final oplusFake = FakeGenerate(truncateTail: true);
+        await run(
+          oplusComposer: oplusSupported(
+            gen: ({required String imagePath, required String videoPath}) =>
+                oplusFake.call(
+                  imagePath: imagePath,
+                  videoPath: videoPath,
+                  root: io._root,
+                ),
+          ),
+        );
+        final d1Lines = lines.where((l) => l.contains('降级 D1')).toList();
+        expect(d1Lines, hasLength(1), reason: 'D1 收尾恰一次');
+        expect(d1Lines.single, contains('合成产物自校验失败'));
+        expect(
+          d1Lines.single,
+          isNot(contains('T3')),
+          reason:
+              'realme 支路 xiaomi.generate 为 null → xiaomiOracle=null,'
+              '仅字节三段校验,reason 为既有文案无 T3 标记',
+        );
+        expect(saved, isEmpty, reason: '可疑产物不落盘');
+        expect(savers.galleryCalls, [GalleryAction.saveLivpPair]);
+        expect(savers.downloadsCalls, hasLength(1));
+      },
+    );
+
+    test('xiaomi supported 桩与 oplus 桩同时注入 → xiaomi.generate 胜出、'
+        'oplus 假件零调用(D8 优先级)', () async {
+      final oplusFake = FakeGenerate();
+      await run(
+        xiaomiComposer: xiaomiSupported(
+          gen: ({required String imagePath, required String videoPath}) =>
+              generate.call(
+                imagePath: imagePath,
+                videoPath: videoPath,
+                root: io._root,
+              ),
+          verify: (_) async => true,
+        ),
+        oplusComposer: oplusSupported(
+          gen: ({required String imagePath, required String videoPath}) =>
+              oplusFake.call(
+                imagePath: imagePath,
+                videoPath: videoPath,
+                root: io._root,
+              ),
+        ),
+      );
+      expect(
+        generate.calls,
+        hasLength(1),
+        reason: 'xiaomi 假 generate 被调(经 flm 假件构造合法产物)',
+      );
+      expect(
+        oplusFake.calls,
+        isEmpty,
+        reason: 'D8:xiaomi > oplus,链首位命中后 oplus 假件零调用',
+      );
+      expect(saved.single.$2, 'IMG_0001.jpg');
+      expect(io.toasts.single, contains('实况图已存入相册'));
     });
   });
 
