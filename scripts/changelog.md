@@ -1,4 +1,5 @@
 ## 2026-11-30
+- **iOS 后台上传修复部署 prod**——基线对账 69ed1ab 起增量 31 文件(25 App/API+6 web 源码顺带对齐)tar.gz 150KB scp 一次过,md5 双侧三文件一致(settings 7457a9b8…/assets 1cb73cd1…/bg 通道 88fe6e34…);**铁序执行**:alembic 对账 current=head(0024,零迁移免 upgrade)→ restart ms-api ms-worker(**非 force-recreate**,容器 IP 不变免动 poc-nginx);验证全过:settings `presigned_part_ttl=7200`/`normal_ttl=900`、容器 pytest **3 passed**(/app/tests 不存在先建再 docker cp;撞钉子「容器 pytest 必 `-o asyncio_mode=auto`」+补 pytest-asyncio)、auth/me 401、web 200、**SPA 指纹 index-Z3I_UJ3f.js 未动**(本次零 web 构建产物变更)。iOS 后台上传修复至此 dev+prod 双环境上线;**iOS 真机 T1-T6 与 App 发版待指令**。
 - **iOS 后台上传修复部署 dev**——`299cafa` 起增量同步至 hh2 dev(msdev/ms)并重启 ms-api-dev/ms-worker-dev;deploy_lan tar 全量流撞坑 B 断流(暂存 15s 零增长判死)→按配方切**增量外科手术通道**(git diff 25 文件打 tar.gz 118KB scp 一次过,md5 双侧一致 1cb73cd1…/7457a9b8…,DEPLOYED.md 随包落位记部署通道);验证全过:settings `presigned_part_ttl=7200`/`normal_ttl=900` 隔离正确、容器内 pytest `test_sign_part_ttl.py` **3 passed**(docker cp 拷入,`/app/tests` 是容器本地旧副本非挂载)、登录 200/auth/me 401/web 200、alembic current=head(0024,本周期零迁移);healthz 403 为代理链历史口径(跳板机同款)非故障。**prod 部署与 iOS 真机验收 T1-T6 待指令**。
 
 ## 2026-11-28
