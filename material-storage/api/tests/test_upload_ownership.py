@@ -10,6 +10,7 @@
 - **键缺失一律 403**;Redis 异常 → 503 redis_down;session 路径不校验(现状)。
 
 运行:dev 容器(需 **ms-redis**);DB/MinIO 用 fake 隔离(presign 替身)。
+fixture=function 级:session 级池 × pytest-asyncio 函数级 loop 会串 loop(2026-12-01 P2 修复)。
 """
 from __future__ import annotations
 
@@ -32,16 +33,23 @@ PAT_USER_ID = uuid.uuid4()
 OTHER_USER_ID = uuid.uuid4()
 
 
-@pytest.fixture(scope="session")
+# P2(2026-12-01):function 级 —— session 级池绑定首个测试的事件循环,后续
+# 测试换 loop 即 "attached to a different loop"/"Event loop is closed";且
+# session teardown 报错会记到最后一个用例头上。改为每测新建 + finally 关闭,
+# ping 失败仍 pytest.skip(签名不变,只改作用域与生命周期)。
+@pytest.fixture
 async def redis_client():
     settings = get_settings()
     client = redis_asyncio.from_url(str(settings.redis_url), decode_responses=True)
     try:
         await client.ping()
     except Exception:
+        await client.aclose()
         pytest.skip("Redis 不可达:本文件需 ms-redis(dev 容器内跑)")
-    yield client
-    await client.aclose()
+    try:
+        yield client
+    finally:
+        await client.aclose()
 
 
 class FakePresign:

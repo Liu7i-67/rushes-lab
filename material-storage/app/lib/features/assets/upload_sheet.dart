@@ -9,6 +9,7 @@
 /// upload_progress_pill.dart;此处 export 保持既有公开 API 不变。
 library;
 
+import 'dart:async' show unawaited;
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -155,11 +156,12 @@ Future<String> enqueueLocalUpload({
   List<int>? bytes,
   String? contentType,
   EnrollResult? enrolled, // A10/F4:iOS 入伍结果非空 → 走「收割+complete」直入队轨
-  int? totalBytes, // P0-2:enrolled 轨免源(loader 轨 path/bytes 双空),透传估算值
+  // P0-2:enrolled 轨免源(loader 轨 path/bytes 双空);P2-10:入伍真值
+  int? totalBytes,
 }) async {
   // P0-2:enrolled 轨免源——分片已在系统后台会话,worker 只收割+complete,
-  // 断言放行 path/bytes 双空;totalBytes 由调用方透传(loader 轨=fileSize 估算,
-  // 真值以分片和为准;队列展示/进度分母即本值,进度按句柄收割推进不受影响)。
+  // 断言放行 path/bytes 双空;totalBytes 由调用方透传(P2-10:入伍真值
+  // EnrollResult.totalBytesReal;队列展示/进度分母即本值,进度按句柄收割推进)。
   assert(
     (path == null) != (bytes == null) || enrolled != null,
     'path / bytes 必须二选一(仅 enrolled 轨可双空)',
@@ -200,6 +202,12 @@ Future<String> enqueueLocalUpload({
             key: enrolled.key,
           ),
         );
+        // P2-6:队列 token → 入伍 token 取消桥接——原生分片挂在入伍期 sheet
+        // 的 token 名下,队列 token 的 cancelForToken 对其恒 no-op;桥接后
+        // 用户在队列里取消已入伍任务 → 原生在途分片真被取消(不再白占后台
+        // 带宽,bg 通道凭 token→taskId 映射联动),下方清理处
+        // cancelForToken(enrolled.cancelToken) 随之真实生效。
+        unawaited(token.whenCancel.then((_) => enrolled.cancelToken.cancel()));
         // 同工厂取通道:iOS 命中 bg 通道进程级单例(与入伍期 enroller 同实例);
         // completeEnrolled/abortUpload 走 AssetsUploadApi(与 A5b 对账同入口)
         final channel = createPartPutChannel(presignedHttp: api.presignedHttp);
@@ -237,7 +245,8 @@ Future<String> enqueueLocalUpload({
             enrolled.key,
           );
           try {
-            await channel.cancelForToken(token);
+            // P2-6:对入伍 token 发联动取消(队列 token 名下无原生分片)
+            await channel.cancelForToken(enrolled.cancelToken);
           } catch (_) {}
           try {
             await channel.cleanupUpload(enrolled.uploadId);

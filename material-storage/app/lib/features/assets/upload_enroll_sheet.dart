@@ -6,16 +6,17 @@
 /// 不依赖 Dart 存活。PopScope 禁返回 + 唯一「取消」按钮(D1:防误触;
 /// 取消经 CancelToken 通知 enroller,等 run 收尾后统一 pop)。
 ///
-/// 返回值:true=全部入伍完成;false=用户取消;null=部分失败(仍可继续,
-/// 失败项由调用方按结果差集记 skipped)。意外异常同样 pop null(会话清理
-/// 由 enroller 尽力 abort,D4),本层只负责 toast 兜底提示。
+/// 返回值:true=全部入伍完成;false=用户取消(含 run 抛取消类异常,P2-4);
+/// null=部分失败(仍可继续,失败项由调用方按结果差集记 skipped)。取消类
+/// pop(false) 不 toast(flow 对 false 已统一提示「已取消上传」);意外异常
+/// pop null(会话清理由 enroller 尽力 abort,D4),本层只负责 toast 兜底提示。
 ///
 /// 与 A3 的类型缝(并行包 upload_enroller.dart,未就绪时 analyze 报 undefined
 /// 属预期):EnrollBatchOutcome 暴露成功结果列表 `results`;EnrollProgress 为
 /// 回调 `void Function(int done, int total, String currentName)`。
 library;
 
-import 'package:dio/dio.dart' show CancelToken;
+import 'package:dio/dio.dart' show CancelToken, DioException, DioExceptionType;
 import 'package:flutter/material.dart';
 
 import '../../core/api/ms_api.dart' show errorMessage;
@@ -99,11 +100,19 @@ class _EnrollSheetState extends State<_EnrollSheet> {
       outcome = await widget.run(_onProgress, _token);
     } catch (e) {
       if (!mounted) return;
-      // 非取消的意外异常:toast 兜底后按「部分失败」收口(pop null);
-      // 已建会话的尽力 abort 由 enroller 内部负责(D4),本层不重复清理。
-      if (!_token.isCancelled) {
-        widget.toast(errorMessage(e, '准备上传失败,请稍后重试'));
+      // P2-4 取消分类:run 抛 cancel 型 DioException 或 token 已取消 → 按
+      // 用户取消口径 pop(false) 且不 toast(flow 对 false 统一提示「已取消
+      // 上传」,本层不重复);非取消的意外异常:toast 兜底后按「部分失败」
+      // 收口(pop null);已建会话的尽力 abort 由 enroller 内部负责(D4),
+      // 本层不重复清理。
+      final cancelled =
+          _token.isCancelled ||
+          (e is DioException && e.type == DioExceptionType.cancel);
+      if (cancelled) {
+        _pop(false);
+        return;
       }
+      widget.toast(errorMessage(e, '准备上传失败,请稍后重试'));
       _pop(null);
       return;
     }

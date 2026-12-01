@@ -332,4 +332,37 @@ void main() {
       throwsA(isA<AssertionError>()),
     );
   });
+
+  test('P2-6/P2-10: EnrollResult 透传入伍 cancelToken 与 totalBytesReal '
+      '(loader 轨=物化真值非估算)', () async {
+    final (enroller, adapter, ch) = makeEnroller();
+    final token = CancelToken();
+    const ps = MsApi.partSize;
+    final outcome = await enroller.enroll([
+      item('a.jpg', totalBytes: ps + 1, bytes: Uint8List(ps + 1)),
+      EnrollItem(
+        filename: 'lazy.livp',
+        folderId: 'f1',
+        where: '项目A/夹B',
+        contentType: 'application/zip',
+        totalBytes: 100, // 估算声明(仅展示口径)
+        bytesLoader: () async => Uint8List.fromList([1, 2, 3, 4, 5, 6, 7]),
+      ),
+    ], cancelToken: token);
+    expect(
+      outcome.enrolled.first.cancelToken,
+      same(token),
+      reason: 'P2-6:入伍期 token 传出(队列侧取消桥接锚点)',
+    );
+    expect(
+      outcome.enrolled.first.totalBytesReal,
+      ps + 1,
+      reason: 'P2-10:bytes 轨=bytes.length 真值',
+    );
+    expect(
+      outcome.enrolled.last.totalBytesReal,
+      7,
+      reason: 'P2-10:loader 轨=物化后长度,非 item.totalBytes(100) 估算',
+    );
+  });
 }

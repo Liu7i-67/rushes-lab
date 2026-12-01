@@ -215,13 +215,14 @@ async def create_upload(
         # D9 归属绑定:写键必须在端点内(拿得到 upload_id);失败 fail-closed 503
         await _bind_upload_owner(request, upload_id, user_id, presign, bucket, key)
     # 会话元数据(2026-12-01 iOS 后台上传 D5):批量签名端点据此校验 bucket/key
-    # 与 create 登记一致(不一致按「会话不存在」409 同文案,不泄露登记细节);
-    # status 端点(对账包)读 size_bytes 回填 expected_parts。写失败只 log,
-    # 不影响 create 本身(降级哲学见 services/upload_meta.py)
+    # 与 create 登记一致(不一致按「会话不存在」409 同文案,不泄露登记细节),
+    # 并校验 user_id 归属(P2-9,非本人 403);status 端点(对账包)读 size_bytes
+    # 回填 expected_parts。写失败只 log,不影响 create 本身(降级哲学见
+    # services/upload_meta.py)
     await save_upload_meta(
         _upload_redis(request), upload_id,
         bucket=bucket, key=key,
-        folder_id=str(payload.folder_id), user_id=str(user_id),
+        user_id=str(user_id),  # P2-9:归属校验活字段(folder_id 死字段已删)
         size_bytes=payload.size_bytes,
     )
     return UploadMultipartCreateOut(upload_id=upload_id, key=key, bucket=bucket)
@@ -267,6 +268,11 @@ async def sign_parts(
     过期 / Redis 不可用)或 bucket/key 与登记不一致一律 409「上传会话不存在或
     已过期」—— 同一文案不区分原因、不泄露登记细节;既有单分片签名端点无此
     校验是存量缺口,批量端点按方案钉死补上(否则一次可签 64 片放大 64 倍)。
+
+    P2-9 归属校验:meta.user_id 在且非当前 user → 403(与 mcp_gate D9 归属
+    语义对齐,防同租户他用户对自己无干的会话批量签名);P2-1 分片上限:
+    meta.size_bytes 可算时 start+count-1 不得超出 ceil(size/16MB),超出 400
+    (detail 带实际片数,客户端据此重签)。
     """
     # 400 边界按契约显式拦(FastAPI Query 的 ge/le 校验失败是 422,与 §5.1 的 400 不符)
     if start < 1:
@@ -277,6 +283,22 @@ async def sign_parts(
     meta = await get_upload_meta(_upload_redis(request), upload_id)
     if meta is None or meta.get("bucket") != bucket or meta.get("key") != key:
         raise HTTPException(409, "上传会话不存在或已过期")
+    # P2-9 归属校验(与 mcp_gate D9 归属语义对齐):meta.user_id 在且非当前
+    # user → 403,防同租户他用户对自己无干的会话批量签名;旧键缺 user_id
+    # (防御口径)维持放行,不因升级错杀在途上传
+    meta_user = meta.get("user_id")
+    if meta_user is not None and meta_user != str(user.id):
+        raise HTTPException(403, "无权签名该上传会话")
+    # P2-1 分片上限:meta 带 size_bytes 时按 ceil(size/16MB)(至少 1)算该会话
+    # 分片数,start+count-1 超出 → 400(detail 带实际片数);size_bytes 缺失/
+    # 损坏(旧会话/坏行)→ 现状不拦,与单签名路径口径一致
+    size_hint = meta.get("size_bytes")
+    if isinstance(size_hint, int):
+        expected = max(1, math.ceil(size_hint / _UPLOAD_PART_SIZE_BYTES))
+        if start + count - 1 > expected:
+            raise HTTPException(
+                400, f"分片号超出会话范围(该会话共 {expected} 片),请重新上传",
+            )
 
     settings = get_settings()
     urls = [
@@ -307,6 +329,9 @@ async def _complete_idempotent_hit(
     其余情况(无资产 / uploader 不同 / head 404 / size 不匹配)返回 None,
     调用方维持既有 409 文案。head 的 ClientError(NoSuchKey/404 等)在此吞掉
     归为未命中(只记 log)—— 重复 complete 绝不能因对象缺失变 500。
+    P2-2:吞的面从 ClientError 扩到 Exception —— botocore 连接类
+    (EndpointConnectionError 等 BotoCoreError)穿透同样会 500,幂等判定绝不
+    因对象查询异常变 500(与 docstring 既有语义对齐)。
     """
     asset = await db.scalar(
         select(Asset).where(
@@ -320,9 +345,10 @@ async def _complete_idempotent_hit(
     try:
         # 同步 boto3 → to_thread(铁律)
         head = await asyncio.to_thread(presign.head_object, payload.bucket, payload.key)
-    except ClientError as e:
+    except Exception as e:
         # 对象已不在(被 hard purge / 外力清理):首次入库的证据链断裂,
-        # 按未命中处理落 409,不向上抛
+        # 按未命中处理落 409,不向上抛;P2-2:连接类异常(EndpointConnectionError
+        # 等 BotoCoreError)同吞 —— 幂等判定绝不因对象查询异常变 500
         log.info(
             "complete 幂等判定 head 失败,按未命中处理 bucket=%s key=%s err=%s",
             payload.bucket, payload.key, e,
@@ -529,6 +555,11 @@ async def upload_status(
     db: AsyncSession = Depends(get_db),
     presign: PresignService = Depends(get_presign),
     user: CurrentUser = Depends(get_current_user),  # 至少要认证;同 sign_part(§5.3)
+    # P2-3:completed 分支 can_read 复核所需依赖。序在 user 之后 —— 未认证
+    # 401 必须先于权限依赖解析(get_permissions/get_is_system_admin 要 app.state
+    # 才能解析),勿前移
+    permissions: PermissionsService = Depends(get_permissions),
+    is_system_admin: bool = Depends(get_is_system_admin),
 ) -> UploadStatusOut:
     """会话对账(iOS 后台补完 §5.3):assets 表 / list_parts / 会话元数据三源合成三态。
 
@@ -538,8 +569,11 @@ async def upload_status(
       本地已知总片数判「齐/不齐」);
     - gone:NoSuchUpload 且无资产(被 abort / 超期清走)—— 客户端可直接标失败。
 
-    认证同 sign_part(至少认证用户,细粒度 check 不在此做):status 只读且
-    调用方本就持有 create 时下发的 upload_id,泄露面与单签名端点同口径。
+    认证同 sign_part(至少认证用户);open/gone 分支细粒度 check 不在此做
+    (status 只读且调用方本就持有 create 时下发的 upload_id,泄露面与单签名
+    端点同口径,404/403 反会泄露资产元数据)。completed 分支 P2-3 起例外:
+    回传的是完整 AssetOut,须对所属 folder 做 can_read 复核(夹已删 404、
+    无权 403)—— 任意认证用户凭 bucket+key 换回资产元数据的旧洞收口。
     """
     asset = await db.scalar(
         select(Asset).where(
@@ -549,6 +583,19 @@ async def upload_status(
         )
     )
     if asset is not None:
+        # P2-3:completed 回传完整 AssetOut,补读权限复核 —— folder 载体判定
+        # sensitive 与否;夹已被并发删/清理 → 无法确认权限,404 明示
+        folder = await db.get(Folder, asset.folder_id)
+        if folder is None:
+            raise HTTPException(404, "文件夹已删除,无法确认访问权限")
+        allowed = is_system_admin or await permissions.check(
+            user_subject=user.subject,
+            relation="can_read",
+            object_type="sensitive_folder" if folder.is_sensitive else "folder",
+            object_id=str(folder.id),
+        )
+        if not allowed:
+            raise HTTPException(403, "无权查看该资产")
         return UploadStatusOut(
             state="completed",
             asset=AssetOut.model_validate(asset),
@@ -562,7 +609,14 @@ async def upload_status(
         if _is_no_such_upload(e):
             # 会话死 + 无资产 = 彻底失效(abort / 超期),给客户端明确终态
             return UploadStatusOut(state="gone", parts=[], expected_parts=None)
-        raise
+        # P2-2:非 NoSuchUpload 的 ClientError(bucket 错配 403 / InvalidPart
+        # 等)归一 503,不再裸 raise 500 —— 对账场景该态是「暂不可判,稍后
+        # 重试」非致命;from e 保留原始堆栈供排查
+        log.warning(
+            "status: list_parts 非 NoSuchUpload ClientError upload_id=%s err=%s",
+            upload_id, e,
+        )
+        raise HTTPException(503, "上传状态查询失败,请稍后重试") from e
     expected_parts: int | None = None
     redis = _upload_redis(request)
     if redis is not None:

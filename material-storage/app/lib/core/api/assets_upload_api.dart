@@ -42,9 +42,8 @@ import 'upload_status_api.dart';
 /// App 进程存活,唤醒/回前台后推进下一窗口。
 const int kSignAheadWindow = 4;
 
-/// 上传 complete 响应丢失(§4.1 已定稿):请求可能已达后端但响应丢失,
-/// 后端 UploadUrlRequest 无幂等键无法查询确认 → 任务标 failed 并提示
-/// 「可能已上传,请先在素材列表核实」,禁止自动重传造成重复资产。
+/// 上传 complete 响应丢失(§4.1 已定稿):请求可能已达后端但响应丢失且无法
+/// 查询确认 → 任务标 failed 提示核实,禁自动重传;P2-8:gone 不再落此兜底。
 class UploadAmbiguousException implements Exception {
   UploadAmbiguousException(this.cause);
 
@@ -61,8 +60,7 @@ class UploadAmbiguousException implements Exception {
 /// (receiveTimeout/connectionError)∪ unknown 下的传输断裂
 /// (HttpException/SocketException——跳板机链路实测「Connection closed
 /// while receiving data」落 unknown,语义同为响应丢失,fail-safe 提示
-/// 核实优于误标失败诱发重复上传)。connectionTimeout=连接未建立、请求
-/// 必未达;cancel=用户取消,两者不算。
+/// 核实优于误标失败诱发重复上传)。connectionTimeout=连接未建立、请求必未达;cancel=用户取消,两者不算。
 bool completeResponseLost(DioException e) {
   final transportBroken =
       e.error is HttpException || e.error is SocketException;
@@ -349,8 +347,8 @@ class AssetsUploadApi {
   );
 
   /// complete 步骤(两轨共用):响应丢失对账(F2)+ 4xx detail 透传。重试:
-  /// retryMayHaveArrived=true(§5.2 幂等,连接类重发安全;原 §4.1「丢失禁自动
-  /// 重传」升级为先查 status 再定,见 catch;[attempt]≥3 判死防循环)。
+  /// retryMayHaveArrived=true(§5.2 幂等,连接类重发安全);丢失先查 status:
+  /// 外层 status=open 重发至多 attempt<3 轮 × 内层 withTransientRetry 3 次 = 至多 12 次 complete POST + 4 次 status GET 后判 UploadAmbiguous(有界,极端网络下的上限)。
   Future<Asset> _completeSession({
     required String folderId,
     required String uploadId,
@@ -381,7 +379,7 @@ class AssetsUploadApi {
       );
     } on DioException catch (e) {
       // F2(§5.2):丢失先查 status 对账:completed=取 asset 成功;open=幂等重发
-      // (attempt<3 封顶);gone/asset 缺失/attempt 超限/status 失败 → §4.1 兜底判死。
+      // (attempt<3 封顶);gone=P2-8 普通失败(见下);余 → §4.1 兜底判死。
       if (!completeResponseLost(e)) rethrow;
       final UploadStatus st;
       try {
@@ -402,7 +400,10 @@ class AssetsUploadApi {
           attempt: attempt + 1,
         );
       }
-      throw UploadAmbiguousException(e);
+      // P2-8:gone=确定未入库(会话死且无资产,非「可能已上传」)→ 普通失败直显可重试;catch abort 幂等无害。
+      throw st.state == UploadState.gone
+          ? ApiException(409, '上传会话已失效,请重新上传')
+          : UploadAmbiguousException(e);
     }
     if (done.statusCode != 200) throw _api.err(done, '完成上传失败');
     return Asset.fromJson(done.data as Map<String, dynamic>);

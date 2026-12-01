@@ -50,6 +50,8 @@ class FakePresign:
         self.abort_calls: list[tuple[str, str, str]] = []  # P1-2b:abort 调用记录
         # P1-2b:剧本化分片(缺省 None 走下方默认,默认合计 = SIZE,与登记自洽)
         self.parts_return: list[dict[str, Any]] | None = None
+        # P2-2:剧本化 list_parts 异常(非 NoSuchUpload ClientError → 503 归一)
+        self.list_parts_error: Exception | None = None
 
     def sign_part_url(self, bucket: str, key: str, upload_id: str, part_number: int,
                       expires_seconds: int = 0, request_base: str | None = None) -> str:
@@ -72,6 +74,8 @@ class FakePresign:
     def list_parts(self, bucket: str, key: str, upload_id: str) -> list[dict[str, Any]]:
         if upload_id in self.dead_sessions:
             raise ClientError({"Error": {"Code": "NoSuchUpload"}}, "ListParts")
+        if self.list_parts_error is not None:  # P2-2:非 NoSuchUpload 剧本
+            raise self.list_parts_error
         if self.parts_return is not None:
             return self.parts_return
         return [{"PartNumber": 1, "Size": PART_SIZE, "ETag": '"aaa"'},
@@ -79,22 +83,27 @@ class FakePresign:
 
 
 def mk_db(row: Any, asset: Any | None = None) -> Any:
-    """db 替身:get 回 row(Folder/Project 字段并集);scalar 返回幂等/status 命中行。"""
+    """db 替身:get 按 model 区分(Folder 走 ns.folder 晚绑定,用例可置 None
+    模拟夹已删,P2-3;Project 等其余回 row 字段并集);scalar 返回幂等/status 命中行。"""
     added: list[Any] = []
-    async def get(model: Any, pk: Any) -> Any: return row
+    async def get(model: Any, pk: Any) -> Any:
+        if getattr(model, "__name__", "") == "Folder":
+            return ns.folder  # 晚绑定:用例事后 ctx.db.folder=None 即生效
+        return row
     async def scalar(stmt: Any) -> Any: return ns.asset  # 晚绑定:用例事后 ctx.db.asset=... 即生效
     async def commit() -> None: pass
     async def refresh(obj: Any) -> None:
         obj.created_at = obj.created_at or datetime.now(UTC)
         obj.media_metadata, obj.tags, obj.user_labels = {}, {}, []
     ns = SimpleNamespace(get=get, scalar=scalar, add=added.append, commit=commit,
-                         refresh=refresh, added=added, asset=asset)
+                         refresh=refresh, added=added, asset=asset, folder=row)
     return ns
 
 
-def mk_services() -> Any:
-    """permissions / audit 合并替身(两个依赖各取所需,互不干扰)。"""
-    async def check(**kw: Any) -> bool: return True
+def mk_services(check_result: bool = True) -> Any:
+    """permissions / audit 合并替身(两个依赖各取所需,互不干扰);P2-3 用例
+    传 check_result=False 模拟无 can_read。"""
+    async def check(**kw: Any) -> bool: return check_result
     async def bootstrap_asset(**kw: Any) -> None: pass
     async def upload(**kw: Any) -> None: pass
     return SimpleNamespace(check=check, bootstrap_asset=bootstrap_asset, upload=upload)
@@ -109,9 +118,13 @@ def mk_asset(uploader_id: uuid.UUID = USER_ID) -> Any:
         created_at=datetime(2026, 12, 1, tzinfo=UTC), tags={}, user_labels=[])
 
 
-async def seed_meta(redis: Any, upload_id: str = UPLOAD_ID) -> None:
-    """走真 upload_meta.save 写会话元数据(create 端点将照此接入;§7 键契约)。"""
-    await save_upload_meta(redis, upload_id, bucket=BUCKET, key=KEY, folder_id=str(FOLDER_ID), user_id=str(USER_ID), size_bytes=SIZE)
+async def seed_meta(redis: Any, upload_id: str = UPLOAD_ID, user_id: str = str(USER_ID),
+                    size_bytes: int = SIZE) -> None:
+    """走真 upload_meta.save 写会话元数据(create 端点将照此接入;§7 键契约)。
+    P2-9 后 meta 结构 = bucket/key/user_id/size_bytes(folder_id 死字段已删,
+    save_upload_meta 签名同步收窄 —— 既有用例适配)。"""
+    await save_upload_meta(redis, upload_id, bucket=BUCKET, key=KEY,
+                           user_id=user_id, size_bytes=size_bytes)
 
 
 @pytest.fixture
@@ -139,7 +152,8 @@ async def ctx(monkeypatch: pytest.MonkeyPatch):
     app.dependency_overrides[get_permissions] = lambda: mk_services()
     app.dependency_overrides[get_audit] = override_audit
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        yield SimpleNamespace(client=ac, presign=presign, db=db, redis=redis, settings=settings)
+        yield SimpleNamespace(client=ac, presign=presign, db=db, redis=redis,
+                              settings=settings, app=app)  # P2-3 用例按需再 override 依赖
 
 
 async def _parts(client: Any, **params: Any):
@@ -288,3 +302,51 @@ async def test_complete_meta_missing_degrades_pass(ctx: Any) -> None:
     r = await _complete(ctx.client)  # 不 seed_meta
     assert r.status_code == 200, r.text
     assert ctx.presign.abort_calls == []
+
+
+# ─── P2 遗留修复(2026-12-01 专职测试轮)─────────────────────────────────────
+
+async def test_batch_sign_part_number_over_expected_400(ctx: Any) -> None:
+    """P2-1:1 片会话签 start=2 → 400,detail 带实际片数(客户端据此重签)。"""
+    await seed_meta(ctx.redis, size_bytes=1024)  # ceil(1024/16MB)=1 片会话
+    r = await _parts(ctx.client, start=2)
+    assert r.status_code == 400, r.text
+    assert "该会话共 1 片" in r.json()["detail"]
+
+
+async def test_batch_sign_other_user_403(ctx: Any) -> None:
+    """P2-9:meta.user_id ≠ 当前 user → 403(同租户他用户不可签他人会话)。"""
+    await seed_meta(ctx.redis, user_id=str(OTHER_ID))
+    assert (await _parts(ctx.client)).status_code == 403
+
+
+async def test_status_clienterror_normalized_503(ctx: Any) -> None:
+    """P2-2:list_parts 抛非 NoSuchUpload 的 ClientError → 归一 503(不再裸 500)。"""
+    ctx.presign.list_parts_error = ClientError(
+        {"Error": {"Code": "AccessDenied"}}, "ListParts")
+    r = await _status(ctx.client)
+    assert r.status_code == 503, r.text
+    assert "上传状态查询失败" in r.json()["detail"]
+
+
+async def test_status_completed_requires_read_permission_403(ctx: Any) -> None:
+    """P2-3:completed 命中须 can_read —— fake check 恒 False:非 admin 403、
+    系统 admin 直通 200(直通路径不调 check,同一 fake 两条路径)。"""
+    ctx.db.asset = mk_asset()
+    ctx.app.dependency_overrides[get_permissions] = lambda: mk_services(check_result=False)
+    r = await _status(ctx.client)
+    assert r.status_code == 403, r.text
+    assert "无权查看该资产" in r.json()["detail"]
+    ctx.app.dependency_overrides[get_is_system_admin] = lambda: True  # admin 直通
+    r = await _status(ctx.client)
+    assert r.status_code == 200, r.text
+    assert r.json()["state"] == "completed"
+
+
+async def test_status_completed_folder_deleted_404(ctx: Any) -> None:
+    """P2-3:completed 命中但所属 folder 已删 → 404(无法确认访问权限)。"""
+    ctx.db.asset = mk_asset()
+    ctx.db.folder = None
+    r = await _status(ctx.client)
+    assert r.status_code == 404, r.text
+    assert "文件夹已删除" in r.json()["detail"]

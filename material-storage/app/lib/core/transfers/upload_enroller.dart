@@ -64,6 +64,8 @@ class EnrollResult {
     required this.key,
     required this.totalParts,
     required this.handles,
+    required this.cancelToken, // P2-6:入伍期 token(队列侧取消桥接锚点)
+    required this.totalBytesReal, // P2-10:实际字节总数(进度分母真值)
   });
 
   final String uploadId;
@@ -71,6 +73,16 @@ class EnrollResult {
   final String key;
   final int totalParts;
   final List<PartHandle> handles;
+
+  /// P2-6:入伍时的取消 token(enroll 内部已持有,传出即可)——原生分片
+  /// 挂在它名下,队列 token 的 cancelForToken 对其恒 no-op,队列侧取消须
+  /// 桥接到本 token 才能真停在途原生分片。
+  final CancelToken cancelToken;
+
+  /// P2-10:该文件实际物化/读取的字节总数(enroll 时已知:path 轨=文件
+  /// size,bytes 轨=bytes.length,loader 轨=物化后长度)。队列展示/进度
+  /// 分母真值,优先于 EnrollItem.totalBytes 估算。
+  final int totalBytesReal;
 }
 
 /// 批次结果:成功入伍列表 + 单文件失败列表(P1-1 单点失败不中断整批)。
@@ -193,6 +205,10 @@ class UploadEnroller {
         key: session.key,
         totalParts: ranges.length,
         handles: handles,
+        // P2-6:入伍 token 透传(无 token 调用=从不取消的占位,原生分片
+        // 未挂任何 token,桥接/联动对其自然 no-op);P2-10:size 即真值。
+        cancelToken: token ?? CancelToken(),
+        totalBytesReal: size,
       );
     } catch (e) {
       if (!_isCancelled(e, token)) {

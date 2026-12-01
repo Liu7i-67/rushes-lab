@@ -34,6 +34,9 @@ class _IdemAdapter implements HttpClientAdapter {
   DioExceptionType? statusErrType;
   var signStatus = 200;
 
+  /// status 响应三态注入(completed 带 asset;gone 无 asset)。
+  var statusState = 'completed';
+
   @override
   Future<ResponseBody> fetch(
     RequestOptions options,
@@ -67,7 +70,9 @@ class _IdemAdapter implements HttpClientAdapter {
       statusCalls++;
       final t = statusErrType;
       if (t != null) throw DioException(requestOptions: options, type: t);
-      return _json({'state': 'completed', 'asset': _asset});
+      return statusState == 'gone'
+          ? _json({'state': 'gone'})
+          : _json({'state': statusState, 'asset': _asset});
     }
     if (options.method == 'DELETE' && path == '/api/v1/assets/uploads/u1') {
       abortCalls++;
@@ -179,6 +184,27 @@ void main() {
     expect(adapter.completeCalls, 3);
     expect(adapter.statusCalls, 3, reason: 'status 查询同口径瞬态重试至穷尽');
     expect(adapter.abortCalls, 1, reason: '失败收尾尽力 abort');
+    expect(ch.cleanups, ['u1'], reason: '临时分片目录清理');
+  });
+
+  test('P2-8: complete 丢失→status gone:抛 ApiException(409,会话已失效) '
+      '非 Ambiguous(gone=确定未入库,文案直显可手动重试)', () async {
+    adapter.completeErrType = DioExceptionType.connectionError;
+    adapter.statusState = 'gone';
+    await expectLater(
+      runUpload(),
+      throwsA(
+        isA<ApiException>()
+            .having((e) => e.status, 'status', 409)
+            .having((e) => e.message, 'message', '上传会话已失效,请重新上传'),
+      ),
+    );
+    expect(adapter.statusCalls, 1, reason: '丢失即对账一次,gone 即判普通失败');
+    expect(
+      adapter.abortCalls,
+      1,
+      reason: '调用方 catch 照常 abort(对 gone 会话幂等 204,无害)',
+    );
     expect(ch.cleanups, ['u1'], reason: '临时分片目录清理');
   });
 
