@@ -1,7 +1,9 @@
 /// 上传入队主体(upload_sheet;选择器与面板见 upload_pick.dart):
 /// - filename 净化/批量入队纯循环/汇总文案(可单测);
 /// - enqueueLocalUpload:相册/文件两路汇合点(bytes 小包轨 / path 流式轨),
-///   worker 内桥接上传会话三元组给队列(feat/ios-bg-upload F5);
+///   worker 内桥接上传会话三元组给队列(feat/ios-bg-upload F5);`enrolled:`
+///   入伍直入队轨(2026-12-01 ios-bg-enqueue A10/F4):分片已在入伍期全部
+///   入系统后台会话,worker 免 create/sign/PUT,只收割 etag → complete;
 /// - 跳过明细收集与汇总 toast。
 /// 空态引导/跳过清单已拆到 upload_guide.dart,进度胶囊拆到
 /// upload_progress_pill.dart;此处 export 保持既有公开 API 不变。
@@ -11,11 +13,15 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../../core/api/assets_upload_api.dart' show AssetsUploadApi;
 import '../../core/api/content_types.dart';
+import '../../core/api/ms_api.dart' show MsApi;
 import '../../core/refresh_bus.dart';
 import '../../core/session.dart';
+import '../../core/transfers/part_put_channel.dart' show createPartPutChannel;
 import '../../core/transfers/transfer_queue.dart';
 import '../../core/transfers/transfer_task.dart';
+import '../../core/transfers/upload_enroller.dart' show EnrollResult;
 import '../../services/app_log.dart';
 import '../../services/livp.dart';
 import '../../widgets/toast.dart';
@@ -148,6 +154,7 @@ Future<String> enqueueLocalUpload({
   String? path,
   List<int>? bytes,
   String? contentType,
+  EnrollResult? enrolled, // A10/F4:iOS 入伍结果非空 → 走「收割+complete」直入队轨
 }) async {
   assert((path == null) != (bytes == null), 'path / bytes 必须二选一');
   final api = session.api!;
@@ -162,9 +169,73 @@ Future<String> enqueueLocalUpload({
     filename: filename,
     where: where,
     totalBytes: totalBytes,
-    onSessionCreated: (s) =>
-        AppLog.info('upload', '上传会话已建立:$filename uploadId=${s.uploadId}'),
+    // A5:对账按 folder 定位失效面(并行包加字段,构造传入)
+    folderId: folderId,
+    onSessionCreated: (s) => AppLog.info(
+      'upload',
+      enrolled != null
+          ? '入伍会话桥接:$filename uploadId=${s.uploadId}'
+          : '上传会话已建立:$filename uploadId=${s.uploadId}',
+    ),
     worker: (onProgress, token) async {
+      // ── 入伍直入队轨(A10/F4/G2):enrolled 非空时,分片已在入伍期全部
+      // 入系统后台会话(不依赖 Dart 存活),worker 免 create/sign/PUT,只做
+      // 「收割 etag → complete」。会话三元组起手即桥接:队列包装层写回 task
+      // 三字段并入快照,语义对齐旧轨 create 成功桥接(F5)。
+      if (enrolled != null) {
+        req.onSessionCreated?.call(
+          TransferUploadSession(
+            uploadId: enrolled.uploadId,
+            bucket: enrolled.bucket,
+            key: enrolled.key,
+          ),
+        );
+        // 同工厂取通道:iOS 命中 bg 通道进程级单例(与入伍期 enroller 同实例);
+        // completeEnrolled/abortUpload 走 AssetsUploadApi(与 A5b 对账同入口)
+        final channel = createPartPutChannel(presignedHttp: api.presignedHttp);
+        final uploadApi = AssetsUploadApi(api);
+        try {
+          final parts = <Map<String, dynamic>>[];
+          var done = 0;
+          // 逐片收割:底层传输已并发在系统会话里,此处仅按序等终态拿 etag
+          // (凭 PartHandle.result 直收,不经通道方法,免能力接口收窄);
+          // 每完成一片推进字节进度(满片 +partSize,末片 clamp 收口)。
+          for (final h in enrolled.handles) {
+            if (token.isCancelled) {
+              throw token.cancelError ?? StateError('用户取消');
+            }
+            final result = await h.result;
+            parts.add({'PartNumber': h.partNumber, 'ETag': result.etag});
+            done = (done + MsApi.partSize).clamp(0, totalBytes);
+            onProgress(done);
+          }
+          await uploadApi.completeEnrolled(
+            folderId: folderId,
+            uploadId: enrolled.uploadId,
+            bucket: enrolled.bucket,
+            key: enrolled.key,
+            parts: parts,
+          );
+          AppLog.info('upload', '✓ 已上传:$filename → $where');
+          notifyUploadSuccess(folderId);
+        } catch (e) {
+          // 失败/取消:尽力 abort 服务端会话 + 联动取消在途原生分片 + 清
+          // 会话临时目录(语义对齐旧轨 catch:abort 不挂 token,失败不阻塞)
+          await uploadApi.abortUpload(
+            enrolled.uploadId,
+            enrolled.bucket,
+            enrolled.key,
+          );
+          try {
+            await channel.cancelForToken(token);
+          } catch (_) {}
+          try {
+            await channel.cleanupUpload(enrolled.uploadId);
+          } catch (_) {}
+          rethrow;
+        }
+        return;
+      }
       // F5 桥接:闭包引用 req 自身字段(req 已构造完成、队列包装已就位)。
       // livp 小包轨(uploadBytes)与流式轨(uploadFile)同口径桥接。
       void bridgeSession(String uploadId, String bucket, String key) =>

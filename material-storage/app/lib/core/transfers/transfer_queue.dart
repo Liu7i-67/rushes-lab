@@ -25,6 +25,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show WidgetsBindingObserver;
 
 import '../api/assets_api.dart' show UploadAmbiguousException;
 import '../api/ms_api.dart' show ApiException, errorMessage;
@@ -34,8 +35,10 @@ import '../../services/notifier.dart';
 import '../../services/transfer_foreground.dart';
 import 'transfer_store.dart';
 import 'transfer_task.dart';
+import 'upload_reconcile.dart';
 
-class TransferQueue extends ChangeNotifier {
+class TransferQueue extends ChangeNotifier
+    with WidgetsBindingObserver, ReconcileLifecycleMixin {
   TransferQueue({
     int? concurrency,
     DateTime Function()? now,
@@ -416,11 +419,13 @@ class TransferQueue extends ChangeNotifier {
     }
     running
         .then((_) {
+          // A-T12:回前台对账已落终态(补 done)则不重复 settle
+          if (task.status.isTerminal) return;
           _settle(id, TransferStatus.done, null);
         })
         .catchError((Object e) {
-          // 取消竞态:取消已落终态,worker 的事后异常(含 abort 失败)不覆盖取消态
-          if (task.status == TransferStatus.canceled) return;
+          // 终态竞态(A-T12):取消/对账落定后 worker 的事后异常不翻回 failed
+          if (task.status.isTerminal) return;
           if (e is UploadAmbiguousException) {
             // §4.1:complete 响应丢失 → failed+特定文案,禁自动重传(本队列本就
             // 无自动重试;文案提醒用户先核实再手动操作)
@@ -469,6 +474,18 @@ class TransferQueue extends ChangeNotifier {
     _syncForeground(); // R4d:可能因此全终态 → 停服务
     notifyListeners();
   }
+  // ── A5/A5b:回前台对账(实现在 upload_reconcile.dart mixin,三出口桥接)──
+
+  @override
+  List<TransferTask> get reconcileTasks => _tasks;
+
+  @override
+  void reconcileSettle(String id, TransferStatus status, String? error) =>
+      _settle(id, status, error);
+
+  @override
+  String reconcileFolderIdOf(TransferTask task) =>
+      _requests[task.id]?.folderId ?? '';
 
   /// 任务 error 字段文案(B9 P2-5 收敛):用户可见 detail 类异常透传 message
   /// (ApiException=后端 detail;SaveAbortException=下载落盘分路中文文案);

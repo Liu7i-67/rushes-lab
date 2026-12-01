@@ -295,6 +295,20 @@ class UploadPartUrlOut(BaseModel):
     expires_in: int
 
 
+class UploadPartUrlItem(BaseModel):
+    """批量签名单条(iOS 后台全量入队 §5.1):分片号 + 分片 PUT presigned URL。"""
+
+    part_number: int
+    url: str
+
+
+class UploadPartUrlsOut(BaseModel):
+    """批量签名响应(§5.1):start..start+count-1 逐片 URL + expires_in(秒)。"""
+
+    urls: list[UploadPartUrlItem]
+    expires_in: int
+
+
 class UploadCompleteIn(BaseModel):
     upload_id: str
     # 必填:complete 按主键解析 folder。按 key 目录前缀反查在生产库会命中跨
@@ -304,6 +318,28 @@ class UploadCompleteIn(BaseModel):
     bucket: str
     key: str
     parts: list[dict[str, int | str]]
+
+
+class UploadPartInfo(BaseModel):
+    """multipart 单片信息(status 端点 open 态回传,iOS 后台对账 §5.3)。"""
+
+    part_number: int
+    size: int
+    etag: str
+
+
+class UploadStatusOut(BaseModel):
+    """GET /uploads/{upload_id}/status 响应(会话对账三态,iOS 后台补完 §5.3)。
+
+    open = multipart 仍在(parts 为已上传分片快照;expected_parts 按会话元数据
+    ceil(size/16MB) 回填,旧会话无元数据 → null,客户端退化为按本地已知总片数判);
+    completed = 资产已入库(asset 非空);gone = 会话已死且无资产(被 abort / 超期清走)。
+    """
+
+    state: Literal["open", "completed", "gone"]
+    asset: AssetOut | None = None
+    parts: list[UploadPartInfo] = []
+    expected_parts: int | None = None
 
 
 # ─── download link ────────────────────────────────────────────────────────────

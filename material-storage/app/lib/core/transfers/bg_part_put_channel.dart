@@ -20,6 +20,13 @@
 /// 结构钉子:Dart 禁止同名 static 与 instance 成员共存,而 PartPutChannel
 /// 接口的 ensureInit 是实例方法、main.dart 启动接线要静态入口——拆成
 /// [BgPartPutChannel] 静态门面 + [BgPartPutChannelImpl] 单例实现两班倒。
+///
+/// A6(feat/ios-bg-enqueue)增量:[BgPartPutChannelImpl.enqueueOnly] 入队
+/// 即返回 [PartHandle](不等 completer 收敛),分片全量进系统后台队列供
+/// iOS 切后台续传,收割走 [BgPartPutChannelImpl.resultOf];准备阶段抽成
+/// _prepare 与 put 共用(任务形态逐字节等价),收尾(在途注销+临时文件
+/// 删除)在 enqueueOnly 路径改挂 completer 终态后(原生任务在后台仍要读
+/// 临时文件,不能在返回时删)。
 library;
 
 import 'dart:async';
@@ -52,8 +59,9 @@ class BgPartPutChannel {
   static Future<void> ensureInit() => instance.ensureInit();
 }
 
-/// 通道实现(单例):PartPutChannel 的 iOS 后台 URLSession 实现。
-class BgPartPutChannelImpl implements PartPutChannel {
+/// 通道实现(单例):PartPutChannel 的 iOS 后台 URLSession 实现;
+/// A6 起兼具 [EnqueueOnlyCapable](入队即返回,供全量入伍)。
+class BgPartPutChannelImpl implements PartPutChannel, EnqueueOnlyCapable {
   BgPartPutChannelImpl._(this._downloader, this._baseDirOverride);
 
   /// 进程级单例:registerCallbacks 按 group 全局注册,多实例会互相顶掉
@@ -110,6 +118,70 @@ class BgPartPutChannelImpl implements PartPutChannel {
   @override
   Future<PartPutResult> put(PartPutRequest req) async {
     await ensureInit();
+    final (file, task, completer) = await _prepare(req);
+    try {
+      final ok = await _dl.enqueue(task);
+      if (!ok) {
+        // 插件拒绝入队(如原生侧找不到上传文件):按未知传输失败收场
+        throw DioException(
+          requestOptions: RequestOptions(path: req.url),
+          type: DioExceptionType.unknown,
+          error: '后台分片任务入队失败(part ${req.partNumber})',
+        );
+      }
+      return await completer.future;
+    } finally {
+      await _finishPart(task.taskId, req.cancelToken, file);
+    }
+  }
+
+  /// A6 入队即返回(feat/ios-bg-enqueue):与 [put] 完全同款的准备阶段
+  /// (写临时分片 + 同款 UploadTask + 在途/cancelToken 联动注册)→ enqueue
+  /// 进系统 background URLSession 队列后**不等收敛**立即返回句柄;终态由
+  /// 调用方(入伍编排器/回前台对账)凭 [resultOf] 收割。收尾(在途注销+
+  /// 临时文件删除)改挂 completer 终态后——原生任务在后台仍要读临时文件,
+  /// 不能像 put 那样在 await 返回时删。
+  @override
+  Future<PartHandle> enqueueOnly(PartPutRequest req) async {
+    await ensureInit();
+    final (file, task, completer) = await _prepare(req);
+    final token = req.cancelToken;
+    final ok = await _dl.enqueue(task);
+    if (!ok) {
+      // 插件拒绝入队(如原生侧找不到上传文件):与 put 同款语义按未知
+      // 传输失败收场,并即刻同步收尾(completer 不会收敛,终态收尾挂不上)
+      await _finishPart(task.taskId, token, file);
+      throw DioException(
+        requestOptions: RequestOptions(path: req.url),
+        type: DioExceptionType.unknown,
+        error: '后台分片任务入队失败(part ${req.partNumber})',
+      );
+    }
+    // 终态后收尾(同 put finally 的三步,仅触发点从「await 终态」改为
+    // 「completer 终态回调」)。ignore() 吞掉派生 future 重发的终态异常
+    // (收割方凭句柄 result 另有监听),避免失败上抛成 unhandled error。
+    completer.future
+        .whenComplete(() => _finishPart(task.taskId, token, file))
+        .ignore();
+    return PartHandle(
+      taskId: task.taskId,
+      result: completer.future,
+      partNumber: req.partNumber,
+      url: req.url,
+    );
+  }
+
+  /// A6 凭句柄收割终态(未终态则等待):句柄内已是 completer.future,
+  /// 直接透传(终态回调 _onStatus 已把它收敛成 etag/同 put 口径的异常)。
+  @override
+  Future<PartPutResult> resultOf(PartHandle handle) => handle.result;
+
+  /// put/enqueueOnly 共用的准备阶段(A6 重构):写临时分片文件 + 构造
+  /// UploadTask(两路径完全同款参数)+ 注册在途映射(含 cancelToken 联动)。
+  /// 返回 (临时文件, 原生任务, 收敛器) 三元组。
+  Future<(File, UploadTask, Completer<PartPutResult>)> _prepare(
+    PartPutRequest req,
+  ) async {
     final filename = 'part-${req.partNumber}.bin';
     final dir = await _sessionDir(req.uploadId);
     final file = File('${dir.path}/$filename');
@@ -145,33 +217,28 @@ class BgPartPutChannelImpl implements PartPutChannel {
       // 本监听空跑(cancelForToken 对空集合 no-op),无需反注册。
       unawaited(token.whenCancel.then((_) => cancelForToken(token)));
     }
-    try {
-      final ok = await _dl.enqueue(task);
-      if (!ok) {
-        // 插件拒绝入队(如原生侧找不到上传文件):按未知传输失败收场
-        throw DioException(
-          requestOptions: RequestOptions(path: req.url),
-          type: DioExceptionType.unknown,
-          error: '后台分片任务入队失败(part ${req.partNumber})',
-        );
+    return (file, task, completer);
+  }
+
+  /// put/enqueueOnly 共用的收尾(A6 重构):注销在途映射(P2-1 空集整键删)
+  /// + 删临时分片文件(目录留待 cleanupUpload/F6 收口)。put 在 finally
+  /// 调用;enqueueOnly 在 completer 终态后调用(A6:原生任务在后台仍要读
+  /// 临时文件,不得在返回时删)。
+  Future<void> _finishPart(String taskId, CancelToken? token, File file) async {
+    _inflight.remove(taskId);
+    if (token != null) {
+      // P2-1:移除 taskId 后空集整键删——进程级单例的 _tokenTasks
+      // 不随上传次数无界累积空 Set+CancelToken
+      final ids = _tokenTasks[token];
+      if (ids != null) {
+        ids.remove(taskId);
+        if (ids.isEmpty) _tokenTasks.remove(token);
       }
-      return await completer.future;
-    } finally {
-      _inflight.remove(task.taskId);
-      if (token != null) {
-        // P2-1:移除 taskId 后空集整键删——进程级单例的 _tokenTasks
-        // 不随上传次数无界累积空 Set+CancelToken
-        final ids = _tokenTasks[token];
-        if (ids != null) {
-          ids.remove(task.taskId);
-          if (ids.isEmpty) _tokenTasks.remove(token);
-        }
-      }
-      // 临时分片文件用完即删(目录留待 cleanupUpload/F6 收口)
-      try {
-        await file.delete();
-      } catch (_) {}
     }
+    // 临时分片文件用完即删(目录留待 cleanupUpload/F6 收口)
+    try {
+      await file.delete();
+    } catch (_) {}
   }
 
   @override

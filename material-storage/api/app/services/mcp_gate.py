@@ -78,10 +78,15 @@ PAT_FORBIDDEN_ROUTES: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-# 上传归属三端点(D9:owner 校验统一在此,勿在端点重复查)
+# 上传归属端点(D9:owner 校验统一在此,勿在端点重复查)。2026-12-01 iOS 后台
+# 上传包新增批量签名 / status 两条会话级端点:不纳入则 PAT 可对非自己的会话
+# 批量签片 / 查对账状态,与归属语义冲突。注意 /parts(3 段)与
+# /parts/{part_number}(4 段)是两条模板,都要在集合里,互不替代
 UPLOAD_OWNED_ROUTES: frozenset[tuple[str, str]] = frozenset(
     {
         ("GET", "/api/v1/assets/uploads/{upload_id}/parts/{part_number}"),
+        ("GET", "/api/v1/assets/uploads/{upload_id}/parts"),
+        ("GET", "/api/v1/assets/uploads/{upload_id}/status"),
         ("POST", "/api/v1/assets/uploads/{upload_id}/complete"),
         ("DELETE", "/api/v1/assets/uploads/{upload_id}"),
     }

@@ -7,6 +7,11 @@
 /// feat/ios-bg-upload F5 起上传任务带会话三元组(uploadId/bucket/key):
 /// create 成功后写回 task 并入快照,供「进程中断」恢复时尽力 abort 服务端
 /// multipart 会话(D6,减少孤儿分片)。
+///
+/// feat/ios-bg-enqueue A8 起上传任务带可空 enrolledParts(iOS 全量入伍):
+/// 该文件已 enqueueOnly 进系统后台队列的分片总数,供回前台对账判「分片
+/// 齐/不齐」(服务端 expected_parts 缺失时退化用本地值);null=未入伍/
+/// 非 iOS(Android dio 顺序路径)。
 library;
 
 import 'package:dio/dio.dart';
@@ -63,6 +68,7 @@ class TransferRequest {
     required this.totalBytes,
     required this.worker,
     this.onSessionCreated,
+    this.folderId,
   });
 
   final TransferKind kind;
@@ -84,6 +90,11 @@ class TransferRequest {
   /// 见 upload_sheet.dart)读到的必是包装层。retry 重新入队前由队列归还
   /// 原回调再按新任务重新包装,防旧包装闭包写回已移除的任务。
   void Function(TransferUploadSession session)? onSessionCreated;
+
+  /// 所属文件夹 id(A5b 回前台对账补 complete 用,§5.2 body.folder_id):
+  /// 入伍/enqueueLocalUpload 入队侧传入;req 本不入快照,恢复的历史任务
+  /// 缺失 → 对账侧空串跳过补 complete,交既有 worker 重试。
+  final String? folderId;
 }
 
 class TransferTask {
@@ -100,6 +111,7 @@ class TransferTask {
     this.uploadId,
     this.uploadBucket,
     this.uploadKey,
+    this.enrolledParts,
   });
 
   final String id;
@@ -118,6 +130,12 @@ class TransferTask {
   String? uploadId;
   String? uploadBucket;
   String? uploadKey;
+
+  /// 已入伍分片数(A8,feat/ios-bg-enqueue):iOS 全量入队模式下该文件
+  /// enqueueOnly 进系统后台队列的分片总数;null=未入伍/非 iOS。可变+可空
+  /// 构造参数可选:入伍编排器写回并入快照,回前台对账(A5b)据此判分片
+  /// 齐/不齐(服务端 expected_parts=null 的旧会话退化用本地值)。
+  int? enrolledParts;
 
   /// 瞬态标记(不入快照):仅 decodeTasks 对快照非终态任务改写「进程中断」
   /// 时置位。队列恢复路径据此区分「本次恢复的中断任务」(应尽力 abort)与

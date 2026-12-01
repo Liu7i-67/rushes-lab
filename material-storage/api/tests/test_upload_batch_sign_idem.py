@@ -1,0 +1,260 @@
+"""批量签名 / complete 幂等 / status 三态 / TTL 默认 — iOS 后台上传离线单测。
+
+需求:docs/qdev/2026-12-01-ios-bg-enqueue.md §8.1 S-T1~S-T13(契约 §5.1-§5.4)。
+离线不连 DB / OpenFGA / MinIO / 真 Redis:最小 FastAPI + assets router +
+dependency_overrides(范式 test_notifications_router.py;S-T12 不 override 认证依赖
+同款);presign 替身照 test_upload_ownership.py;Settings 构造照 test_sign_part_ttl.py;
+元数据用 tests/helpers/fake_redis.py FakeRedis + 真 upload_meta(§7 键契约)。
+批量端点按 §5.1:GET /uploads/{id}/parts。
+"""
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from botocore.exceptions import ClientError
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from app.db.session import get_db
+from app.deps import CurrentUser, get_audit, get_current_user, get_is_system_admin, get_permissions
+from app.routers import assets as assets_router
+from app.services.upload_meta import save_upload_meta, upload_meta_key
+from app.settings import Settings
+from tests.helpers.fake_redis import FakeRedis
+
+USER_ID, OTHER_ID, FOLDER_ID, PROJECT_ID = (uuid.uuid4() for _ in range(4))
+BUCKET, KEY, UPLOAD_ID = "ms-proj", "folder-a/clip.mp4", "up-batch-1"
+SIZE, PART_SIZE = 50 * 1024 * 1024, 16 * 1024 * 1024  # 50MB → ceil(size/16MB) = 4 片
+
+
+def mk_settings(**overrides: object) -> Settings:
+    """最小必填字段凑 Settings(与 test_sign_part_ttl.mk_settings 同款,不触 .env)。"""
+    base: dict[str, object] = {
+        "env": "test", "db_url": "postgresql+asyncpg://u:p@localhost/db",
+        "redis_url": "redis://localhost:6379/0", "minio_access_key": "k",
+        "minio_secret_key": "s", "openfga_store_id": "01TEST", "session_jwt_secret": "t",
+        "minio_endpoint_internal": "http://minio:9000", "minio_endpoint_public": "http://x:9000",
+        "openfga_api_url": "http://openfga:8080", "web_app_base_url": "http://localhost/w/"}
+    return Settings(**{**base, **overrides})  # type: ignore[arg-type]
+
+
+class FakePresign:
+    """presign 替身:批量签名只产 URL;complete/head/list_parts 按剧本演。"""
+    def __init__(self) -> None:
+        self.dead_sessions: set[str] = set()   # 已死会话(重复 complete / gone)
+        self.part_calls: list[int] = []        # sign_part_url 收到的 part_number
+
+    def sign_part_url(self, bucket: str, key: str, upload_id: str, part_number: int,
+                      expires_seconds: int = 0, request_base: str | None = None) -> str:
+        self.part_calls.append(part_number)
+        return f"https://minio.example/{bucket}/{key}?partNumber={part_number}&sig=fake"
+
+    def complete_multipart_upload(self, bucket: str, key: str, upload_id: str,
+                                  parts: list[dict[str, Any]]) -> dict[str, Any]:
+        if upload_id in self.dead_sessions:  # 会话已死(重复提交/被 abort)
+            raise ClientError({"Error": {"Code": "NoSuchUpload"}}, "CompleteMultipartUpload")
+        return {"location": None, "etag": "d41d8", "version_id": None}
+
+    def head_object(self, bucket: str, key: str) -> dict[str, Any]:
+        return {"size_bytes": SIZE, "content_type": "video/mp4", "etag": "d41d8",
+                "version_id": None, "last_modified": None, "metadata": {}}
+
+    def list_parts(self, bucket: str, key: str, upload_id: str) -> list[dict[str, Any]]:
+        if upload_id in self.dead_sessions:
+            raise ClientError({"Error": {"Code": "NoSuchUpload"}}, "ListParts")
+        return [{"PartNumber": 1, "Size": PART_SIZE, "ETag": '"aaa"'},
+                {"PartNumber": 2, "Size": 1024, "ETag": '"bbb"'}]
+
+
+def mk_db(row: Any, asset: Any | None = None) -> Any:
+    """db 替身:get 回 row(Folder/Project 字段并集);scalar 返回幂等/status 命中行。"""
+    added: list[Any] = []
+    async def get(model: Any, pk: Any) -> Any: return row
+    async def scalar(stmt: Any) -> Any: return ns.asset  # 晚绑定:用例事后 ctx.db.asset=... 即生效
+    async def commit() -> None: pass
+    async def refresh(obj: Any) -> None:
+        obj.created_at = obj.created_at or datetime.now(UTC)
+        obj.media_metadata, obj.tags, obj.user_labels = {}, {}, []
+    ns = SimpleNamespace(get=get, scalar=scalar, add=added.append, commit=commit,
+                         refresh=refresh, added=added, asset=asset)
+    return ns
+
+
+def mk_services() -> Any:
+    """permissions / audit 合并替身(两个依赖各取所需,互不干扰)。"""
+    async def check(**kw: Any) -> bool: return True
+    async def bootstrap_asset(**kw: Any) -> None: pass
+    async def upload(**kw: Any) -> None: pass
+    return SimpleNamespace(check=check, bootstrap_asset=bootstrap_asset, upload=upload)
+
+
+def mk_asset(uploader_id: uuid.UUID = USER_ID) -> Any:
+    """预置已入库资产(幂等判定 / status completed 命中行),AssetOut 字段并集。"""
+    return SimpleNamespace(
+        id=uuid.uuid4(), folder_id=FOLDER_ID, filename="clip.mp4", minio_bucket=BUCKET,
+        minio_key=KEY, etag="d41d8", minio_version_id=None, size_bytes=SIZE,
+        content_type="video/mp4", uploader_id=uploader_id, notes=None, deleted_at=None,
+        created_at=datetime(2026, 12, 1, tzinfo=UTC), tags={}, user_labels=[])
+
+
+async def seed_meta(redis: Any, upload_id: str = UPLOAD_ID) -> None:
+    """走真 upload_meta.save 写会话元数据(create 端点将照此接入;§7 键契约)。"""
+    await save_upload_meta(redis, upload_id, bucket=BUCKET, key=KEY, folder_id=str(FOLDER_ID), user_id=str(USER_ID), size_bytes=SIZE)
+
+
+@pytest.fixture
+async def ctx(monkeypatch: pytest.MonkeyPatch):
+    """最小 FastAPI + assets router:全依赖替身 + FakeRedis(不跑 lifespan,零外部依赖)。"""
+    settings = mk_settings()
+    monkeypatch.setattr("app.routers.assets.get_settings", lambda: settings)
+    presign, redis = FakePresign(), FakeRedis()
+    db = mk_db(SimpleNamespace(id=FOLDER_ID, minio_prefix="folder-a/", is_sensitive=False,
+                               project_id=PROJECT_ID, minio_bucket=BUCKET))
+    app = FastAPI()
+    app.include_router(assets_router.router, prefix="/api/v1/assets")
+    app.state.presign = presign  # get_presign 从 state 取(test_upload_ownership 同款)
+    app.state.redis = redis
+    app.state.arq_pool = SimpleNamespace()  # complete 缩略图派发兜底(fire-and-forget)
+    async def override_db():
+        yield db
+    async def override_user():
+        return CurrentUser(id=USER_ID, name="tester")
+    async def override_audit():
+        yield mk_services()
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = override_user
+    app.dependency_overrides[get_is_system_admin] = lambda: False
+    app.dependency_overrides[get_permissions] = lambda: mk_services()
+    app.dependency_overrides[get_audit] = override_audit
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield SimpleNamespace(client=ac, presign=presign, db=db, redis=redis, settings=settings)
+
+
+async def _parts(client: Any, **params: Any):
+    return await client.get(f"/api/v1/assets/uploads/{UPLOAD_ID}/parts", params={
+        "bucket": params.pop("bucket", BUCKET), "key": params.pop("key", KEY), **params})
+
+
+async def _complete(client: Any, upload_id: str = UPLOAD_ID):
+    return await client.post(f"/api/v1/assets/uploads/{upload_id}/complete", json={
+        "upload_id": upload_id, "folder_id": str(FOLDER_ID), "bucket": BUCKET, "key": KEY,
+        "parts": [{"partNumber": 1, "etag": "aaa"}, {"partNumber": 2, "etag": "bbb"}]})
+
+
+async def _status(client: Any):
+    return await client.get(f"/api/v1/assets/uploads/{UPLOAD_ID}/status", params={
+        "bucket": BUCKET, "key": KEY})
+
+
+async def test_batch_sign_count4_returns_4_urls(ctx: Any) -> None:
+    """S-T1:count=4 → 4 条 url、part_number 1..4、expires_in=配置值。"""
+    await seed_meta(ctx.redis)
+    r = await _parts(ctx.client, start=1, count=4)
+    assert r.status_code == 200, r.text
+    assert [u["part_number"] for u in r.json()["urls"]] == [1, 2, 3, 4]
+    assert ctx.presign.part_calls == [1, 2, 3, 4]
+    assert r.json()["expires_in"] == ctx.settings.presigned_part_ttl_seconds
+
+
+async def test_batch_sign_count_65_rejected_400(ctx: Any) -> None:
+    """S-T2:count=65 超上界(契约 1-64)→ 400。"""
+    await seed_meta(ctx.redis)
+    assert (await _parts(ctx.client, count=65)).status_code == 400
+
+
+async def test_batch_sign_start_0_rejected_400(ctx: Any) -> None:
+    """S-T2:start=0 越界(契约 start ≥ 1)→ 400。"""
+    await seed_meta(ctx.redis)
+    assert (await _parts(ctx.client, start=0)).status_code == 400
+
+
+async def test_batch_sign_bucket_mismatch_409(ctx: Any) -> None:
+    """S-T3:bucket 与 create 登记不一致 → 409(不泄露登记细节)。"""
+    await seed_meta(ctx.redis)
+    assert (await _parts(ctx.client, bucket="other-bucket")).status_code == 409
+
+
+async def test_batch_sign_no_meta_409(ctx: Any) -> None:
+    """S-T4:会话未 create(元数据键不存在)→ 409。"""
+    assert (await _parts(ctx.client)).status_code == 409
+
+
+async def test_complete_first_time_200(ctx: Any) -> None:
+    """S-T5:首次 complete → 200 + AssetOut;会话元数据随 complete 删除(§7)。"""
+    await seed_meta(ctx.redis)
+    r = await _complete(ctx.client)
+    assert r.status_code == 200, r.text
+    assert r.json()["id"] == str(ctx.db.added[0].id)
+    assert await ctx.redis.get(upload_meta_key(UPLOAD_ID)) is None  # complete 删键
+
+
+async def test_complete_repeat_same_uploader_idempotent_200(ctx: Any) -> None:
+    """S-T6:重复 complete(死会话 ∧ 资产在 ∧ 同 uploader ∧ size 匹配)→ 200 同 id。"""
+    ctx.presign.dead_sessions.add(UPLOAD_ID)
+    ctx.db.asset = mk_asset()
+    r = await _complete(ctx.client)
+    assert r.status_code == 200, r.text
+    assert r.json()["id"] == str(ctx.db.asset.id)
+
+
+async def test_complete_repeat_other_uploader_409(ctx: Any) -> None:
+    """S-T7:重复 complete 但资产 uploader 不同 → 409(防认领他人成品)。"""
+    ctx.presign.dead_sessions.add(UPLOAD_ID)
+    ctx.db.asset = mk_asset(uploader_id=OTHER_ID)
+    assert (await _complete(ctx.client)).status_code == 409
+
+
+async def test_complete_repeat_asset_missing_409(ctx: Any) -> None:
+    """S-T8:重复 complete 但资产不存在(被 abort)→ 409。"""
+    ctx.presign.dead_sessions.add(UPLOAD_ID)
+    assert (await _complete(ctx.client)).status_code == 409
+
+
+async def test_status_open_lists_parts(ctx: Any) -> None:
+    """S-T9:open 态;parts 快照 + expected_parts 按 ceil(size/16MB) 回填(50MB → 4)。"""
+    await seed_meta(ctx.redis)
+    r = await _status(ctx.client)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["state"] == "open" and body["asset"] is None
+    assert [(p["part_number"], p["size"], p["etag"]) for p in body["parts"]] == [
+        (1, PART_SIZE, '"aaa"'), (2, 1024, '"bbb"')]
+    assert body["expected_parts"] == 4  # ceil(50MB / 16MB)
+
+
+async def test_status_completed_returns_asset(ctx: Any) -> None:
+    """S-T10:资产已入库 → state=completed 且 asset 非空(回同一 asset id)。"""
+    ctx.db.asset = mk_asset()
+    r = await _status(ctx.client)
+    assert r.status_code == 200, r.text
+    assert r.json()["state"] == "completed"
+    assert r.json()["asset"]["id"] == str(ctx.db.asset.id)
+
+
+async def test_status_gone_when_no_session_no_asset(ctx: Any) -> None:
+    """S-T11:会话死(NoSuchUpload)∧ 无资产 → state=gone。"""
+    ctx.presign.dead_sessions.add(UPLOAD_ID)
+    r = await _status(ctx.client)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"state": "gone", "asset": None, "parts": [], "expected_parts": None}
+
+
+async def test_status_requires_auth_401(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S-T12:未登录 → 真 get_current_user 401(不 override 认证,同 notifications 用例)。"""
+    monkeypatch.setattr("app.deps.get_settings", lambda: mk_settings())
+    app = FastAPI()
+    app.include_router(assets_router.router, prefix="/api/v1/assets")
+    app.state.presign = SimpleNamespace()  # user 依赖先于 401 解析,须先可解析
+    app.state.auth = SimpleNamespace()  # 未认证路径 touch 而不调用其方法
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        r = await _status(ac)
+    assert r.status_code == 401, r.text
+
+
+def test_presigned_part_ttl_default_6h() -> None:
+    """S-T13:presigned_part_ttl_seconds 默认 7200 → 21600(6h;.env 可覆盖)。"""
+    assert mk_settings().presigned_part_ttl_seconds == 21600

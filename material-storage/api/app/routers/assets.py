@@ -9,6 +9,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import time
 import unicodedata
 import uuid
@@ -50,7 +51,11 @@ from app.models import (
     TrashOut,
     UploadCompleteIn,
     UploadMultipartCreateOut,
+    UploadPartInfo,
+    UploadPartUrlItem,
     UploadPartUrlOut,
+    UploadPartUrlsOut,
+    UploadStatusOut,
     UploadUrlRequest,
 )
 from app.services.asset_cleanup import purge_asset_storage
@@ -60,6 +65,7 @@ from app.services.org import user_is_org_file_deleter
 from app.services.permissions import PermissionsService, is_already_exists_error
 from app.services.presign import PresignService, request_base_from
 from app.services.thumb_exts import is_image_asset, is_video_asset
+from app.services.upload_meta import delete_upload_meta, get_upload_meta, save_upload_meta
 from app.settings import get_settings
 from app.workers.batch_download import (
     AUDITED_TTL,
@@ -82,6 +88,10 @@ log = logging.getLogger(__name__)
 
 # MinIO 撞已失效会话(complete 之后 upload_id 即死;abort 幂等走此分支)
 _NO_SUCH_UPLOAD = "NoSuchUpload"
+
+# status 端点 expected_parts 的分片大小口径(§5.3):ceil(size/16MB),至少 1。
+# 与客户端(kSignAheadWindow 等)按 16MB 切片的既有口径一致,改两侧要同步
+_UPLOAD_PART_SIZE_BYTES = 16 * 1024 * 1024
 
 
 def _is_no_such_upload(e: BaseException) -> bool:
@@ -204,6 +214,16 @@ async def create_upload(
     if getattr(request.state, "auth_method", None) == "pat":
         # D9 归属绑定:写键必须在端点内(拿得到 upload_id);失败 fail-closed 503
         await _bind_upload_owner(request, upload_id, user_id, presign, bucket, key)
+    # 会话元数据(2026-12-01 iOS 后台上传 D5):批量签名端点据此校验 bucket/key
+    # 与 create 登记一致(不一致按「会话不存在」409 同文案,不泄露登记细节);
+    # status 端点(对账包)读 size_bytes 回填 expected_parts。写失败只 log,
+    # 不影响 create 本身(降级哲学见 services/upload_meta.py)
+    await save_upload_meta(
+        _upload_redis(request), upload_id,
+        bucket=bucket, key=key,
+        folder_id=str(payload.folder_id), user_id=str(user_id),
+        size_bytes=payload.size_bytes,
+    )
     return UploadMultipartCreateOut(upload_id=upload_id, key=key, bucket=bucket)
 
 
@@ -225,6 +245,92 @@ async def sign_part(
         request_base=request_base_from(request),
     )
     return UploadPartUrlOut(url=url, expires_in=settings.presigned_part_ttl_seconds)
+
+
+# ─── 批量签名(iOS 后台全量入队,2026-12-01 方案 §5.1 / 决策 D5)──────────────
+# 路由顺序:上方更具体的 /parts/{part_number} 已先注册;本路由 /parts 不带尾段,
+# 二者路径段数不同(4 段 vs 3 段)天然不互相命中,放其后仅为可读性
+@router.get("/uploads/{upload_id}/parts", response_model=UploadPartUrlsOut)
+async def sign_parts(
+    upload_id: str,
+    request: Request,
+    bucket: str = Query(...),
+    key: str = Query(...),
+    start: int = Query(1),
+    count: int = Query(1),
+    presign: PresignService = Depends(get_presign),
+    user: CurrentUser = Depends(get_current_user),  # 至少要认证;细粒度上传 check 在 create_upload 已做
+) -> UploadPartUrlsOut:
+    """一次签 start..start+count-1 共 count 片的 PUT URL(iOS 后台一次签完入队)。
+
+    会话校验(D5):读 create_upload 登记的会话元数据,不存在(未 create / 已
+    过期 / Redis 不可用)或 bucket/key 与登记不一致一律 409「上传会话不存在或
+    已过期」—— 同一文案不区分原因、不泄露登记细节;既有单分片签名端点无此
+    校验是存量缺口,批量端点按方案钉死补上(否则一次可签 64 片放大 64 倍)。
+    """
+    # 400 边界按契约显式拦(FastAPI Query 的 ge/le 校验失败是 422,与 §5.1 的 400 不符)
+    if start < 1:
+        raise HTTPException(400, "start 必须 >= 1")
+    if count < 1 or count > 64:
+        raise HTTPException(400, "count 必须在 1-64 之间")
+
+    meta = await get_upload_meta(_upload_redis(request), upload_id)
+    if meta is None or meta.get("bucket") != bucket or meta.get("key") != key:
+        raise HTTPException(409, "上传会话不存在或已过期")
+
+    settings = get_settings()
+    urls = [
+        UploadPartUrlItem(
+            part_number=part_number,
+            # 签名是纯本地计算,直接调(与上方 sign_part 同风格,不走 to_thread)
+            url=presign.sign_part_url(
+                bucket, key, upload_id, part_number,
+                expires_seconds=settings.presigned_part_ttl_seconds,
+                request_base=request_base_from(request),
+            ),
+        )
+        for part_number in range(start, start + count)
+    ]
+    return UploadPartUrlsOut(urls=urls, expires_in=settings.presigned_part_ttl_seconds)
+
+
+async def _complete_idempotent_hit(
+    db: AsyncSession, presign: PresignService,
+    payload: UploadCompleteIn, user_id: uuid.UUID,
+) -> Asset | None:
+    """complete 幂等判定(iOS 后台补完 §5.2):NoSuchUpload 时先查资产是否已入库。
+
+    幂等命中(返回 Asset)= 三者同时成立:
+    - assets 表有未软删行(minio_bucket + minio_key 精确匹配);
+    - 行的 uploader 就是当前 user(排除他人同名成品被误认成自己的重复提交);
+    - MinIO head_object 可见且 size_bytes 与行内一致(对象真在且与入库时同量)。
+    其余情况(无资产 / uploader 不同 / head 404 / size 不匹配)返回 None,
+    调用方维持既有 409 文案。head 的 ClientError(NoSuchKey/404 等)在此吞掉
+    归为未命中(只记 log)—— 重复 complete 绝不能因对象缺失变 500。
+    """
+    asset = await db.scalar(
+        select(Asset).where(
+            Asset.minio_bucket == payload.bucket,
+            Asset.minio_key == payload.key,
+            Asset.deleted_at.is_(None),
+        )
+    )
+    if asset is None or asset.uploader_id != user_id:
+        return None
+    try:
+        # 同步 boto3 → to_thread(铁律)
+        head = await asyncio.to_thread(presign.head_object, payload.bucket, payload.key)
+    except ClientError as e:
+        # 对象已不在(被 hard purge / 外力清理):首次入库的证据链断裂,
+        # 按未命中处理落 409,不向上抛
+        log.info(
+            "complete 幂等判定 head 失败,按未命中处理 bucket=%s key=%s err=%s",
+            payload.bucket, payload.key, e,
+        )
+        return None
+    if head.get("size_bytes") == asset.size_bytes:
+        return asset
+    return None
 
 
 @router.post("/uploads/{upload_id}/complete", response_model=AssetOut)
@@ -283,7 +389,15 @@ async def complete_upload(
         )
     except ClientError as e:
         if _is_no_such_upload(e):
-            # 会话已死(重复提交 / 已被 abort / 超期):不能 500
+            # 会话已死(重复提交 / 已被 abort / 超期):不能 500。
+            # iOS 后台补完(§5.2/G4):重复 complete 大概率是「首次已成功但响应
+            # 丢失」—— 先做幂等判定,资产已入库(同 uploader + 对象在 + size
+            # 一致)直接回 200 既有 AssetOut;audit/bootstrap/thumbnail 派发首次
+            # 路径已做过,这里不再重复。其余情况(被 abort 的半成品 / 超期 /
+            # uploader 不同)维持原 409 文案不变。
+            idem_asset = await _complete_idempotent_hit(db, presign, payload, user_id)
+            if idem_asset is not None:
+                return AssetOut.model_validate(idem_asset)
             raise HTTPException(
                 409, "上传会话已失效或已提交完成,请刷新后确认文件是否已入库",
             ) from e
@@ -326,6 +440,16 @@ async def complete_upload(
     await db.refresh(asset)
     # D9:complete 成功后释放归属键(multipart 已消费,后续 abort/complete 走 409/204)
     await _release_upload_owner(request, upload_id)
+
+    # 会话元数据随 complete 一并删除(§7:元数据键 create 写、complete/abort 删):
+    # multipart 已消费,元数据留存无意义(status 端点此后走 assets 表命中);
+    # 失败只 log 不影响主流程(键有 TTL 兜底自清)
+    redis = _upload_redis(request)
+    if redis is not None:
+        try:
+            await delete_upload_meta(redis, upload_id)
+        except Exception as e:
+            log.warning("upload: 会话元数据删除失败 upload_id=%s: %s", upload_id, e)
 
     await permissions.bootstrap_asset(
         asset_id=str(asset.id),
@@ -371,6 +495,68 @@ async def complete_upload(
     return AssetOut.model_validate(asset)
 
 
+@router.get("/uploads/{upload_id}/status", response_model=UploadStatusOut)
+async def upload_status(
+    upload_id: str,
+    request: Request,
+    bucket: str = Query(...),
+    key: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    presign: PresignService = Depends(get_presign),
+    user: CurrentUser = Depends(get_current_user),  # 至少要认证;同 sign_part(§5.3)
+) -> UploadStatusOut:
+    """会话对账(iOS 后台补完 §5.3):assets 表 / list_parts / 会话元数据三源合成三态。
+
+    - completed:资产已入库(bucket + key 的未软删行命中),asset 回传;
+    - open:multipart 仍在,parts 为已上传分片快照;expected_parts 按会话元数据
+      ceil(size/16MB) 回填(至少 1;旧会话无元数据 → null,客户端退化为按
+      本地已知总片数判「齐/不齐」);
+    - gone:NoSuchUpload 且无资产(被 abort / 超期清走)—— 客户端可直接标失败。
+
+    认证同 sign_part(至少认证用户,细粒度 check 不在此做):status 只读且
+    调用方本就持有 create 时下发的 upload_id,泄露面与单签名端点同口径。
+    """
+    asset = await db.scalar(
+        select(Asset).where(
+            Asset.minio_bucket == bucket,
+            Asset.minio_key == key,
+            Asset.deleted_at.is_(None),
+        )
+    )
+    if asset is not None:
+        return UploadStatusOut(
+            state="completed",
+            asset=AssetOut.model_validate(asset),
+            parts=[],
+            expected_parts=None,
+        )
+    try:
+        # 同步 boto3 → to_thread(铁律)
+        parts = await asyncio.to_thread(presign.list_parts, bucket, key, upload_id)
+    except ClientError as e:
+        if _is_no_such_upload(e):
+            # 会话死 + 无资产 = 彻底失效(abort / 超期),给客户端明确终态
+            return UploadStatusOut(state="gone", parts=[], expected_parts=None)
+        raise
+    expected_parts: int | None = None
+    redis = _upload_redis(request)
+    if redis is not None:
+        meta = await get_upload_meta(redis, upload_id)
+        # meta 存在即回填(0 字节文件 ceil 后为 0,「至少 1」兜住);键缺失/类型
+        # 异常按无元数据处理(None,客户端退化按本地片数判)
+        size_hint = meta.get("size_bytes") if meta else None
+        if isinstance(size_hint, int):
+            expected_parts = max(1, math.ceil(size_hint / _UPLOAD_PART_SIZE_BYTES))
+    return UploadStatusOut(
+        state="open",
+        parts=[
+            UploadPartInfo(part_number=p["PartNumber"], size=p["Size"], etag=p["ETag"])
+            for p in parts
+        ],
+        expected_parts=expected_parts,
+    )
+
+
 @router.delete("/uploads/{upload_id}", status_code=204)
 async def abort_upload(
     upload_id: str,
@@ -394,6 +580,9 @@ async def abort_upload(
         # 幂等:会话已不存在 = 目标状态已达成
         log.info("abort_upload: 会话已失效,幂等返回 upload_id=%s", upload_id)
     await _release_upload_owner(request, upload_id)
+    # 会话元数据一并清(2026-12-01 iOS 后台上传 D5:abort 后批量签名端点不得
+    # 再为该会话签片);失败只 log 不抛,幂等 204 语义不受影响
+    await delete_upload_meta(_upload_redis(request), upload_id)
 
 
 # ─── list assets ──────────────────────────────────────────────────────────────

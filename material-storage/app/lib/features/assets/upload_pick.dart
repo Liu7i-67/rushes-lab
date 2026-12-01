@@ -1,24 +1,27 @@
 /// 上传选择器与入队(从 upload_sheet.dart 拆出,B3 遗留 348 行拆分件):
 /// 统一上传面板两入口(相册多选/文件多选)+ 逐项打包入队 + 汇总 toast
 /// (app-polish D6:汇总走 [enqueueNamedBatchAndReport]——带名收集跳过明细,
-/// toast 带「查看」打开跳过清单)。来源面板与授权引导 UI 见
-/// upload_source_sheet.dart(§5.6 行数约束);入队与纯函数主体仍在
-/// upload_sheet.dart(enqueueLocalUpload/enqueueBatch)。
+/// toast 带「查看」打开跳过清单);iOS 大批量先经 [runEnrollIfIOS] 入伍过渡页
+/// (2026-12-01 ios-bg-enqueue A9/F4,Android 零变化)。来源面板与授权引导
+/// UI 见 upload_source_sheet.dart;入队与纯函数主体仍在 upload_sheet.dart。
 library;
 
 import 'dart:async' show Completer, Timer;
+import 'dart:io' show File, Platform;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:wechat_assets_picker/wechat_assets_picker.dart';
 
 import '../../core/api/ms_api.dart' show errorMessage;
+import '../../core/transfers/upload_enroller.dart' show EnrollItem;
 import '../../services/album.dart';
 import '../../services/app_log.dart';
 import '../../services/livp.dart';
 import '../../widgets/toast.dart';
 import 'album_upload_name.dart';
 import 'android_motion_upload.dart';
+import 'upload_enroll_flow.dart';
 import 'upload_sheet.dart';
 import 'upload_source_sheet.dart';
 
@@ -51,8 +54,9 @@ Future<void> showUploadSheet(
 );
 
 /// 相册多选(RequestType.all;iOS 实况 → livp 小包轨,其余原文件流式轨;
-/// Android 全原文件)。逐项打包+入队收进 [enqueueNamedBatchAndReport]
-/// (D6:带名收集,单点失败只跳过不中断剩余),完事汇总 toast。
+/// Android 全原文件)。iOS 大批量先预解析入伍候选走过渡页(F4/A9),其余
+/// 逐项打包+入队收进 [enqueueNamedBatchAndReport](D6:带名收集,单点失败
+/// 只跳过不中断剩余),完事汇总 toast。
 Future<void> _pickFromAlbum(
   BuildContext context, {
   required String folderId,
@@ -70,16 +74,45 @@ Future<void> _pickFromAlbum(
   // 真实入队名由 [_enqueueAlbumAsset] 异步解析(titleAsync 真名 + 扩展名);
   // 两者可能不同,属已知取舍(D6),勿当 bug 返工。
   if (!context.mounted) return;
-  await enqueueNamedBatchAndReport(
-    context,
-    where: where,
-    items: picked.map(
-      (e) => (
+  // 旧轨闭包先统一构建(入伍 leftover 与旧流程复用同一份,与 picked 同序)
+  final entries = [
+    for (final e in picked)
+      (
         _albumDisplayName(e),
         () => _enqueueAlbumAsset(e, folderId: folderId, where: where),
       ),
-    ),
+  ];
+  // F4/A9:仅 iOS 预解析入伍候选(零额外解析,Android 零变化);失败项留旧轨
+  final items = <EnrollItem>[];
+  final leftovers = <(String, Future<void> Function())>[];
+  if (Platform.isIOS) {
+    for (var i = 0; i < picked.length; i++) {
+      try {
+        items.add(
+          await _resolveEnrollCandidate(
+            picked[i],
+            folderId: folderId,
+            where: where,
+          ),
+        );
+      } catch (_) {
+        leftovers.add(entries[i]); // iCloud 未下载/原文件不可读:旧轨报错
+      }
+    }
+  }
+  if (!context.mounted) return; // 预解析等待期可能已离页(不入队不上报)
+  final enrolled = await runEnrollIfIOS(
+    context,
+    folderId: folderId,
+    where: where,
+    items: items,
   );
+  if (!context.mounted) return; // 过渡页等待期可能已离页
+  if (enrolled != null) {
+    await finishEnrolled(context, enrolled, items, leftovers, where);
+    return;
+  }
+  await enqueueNamedBatchAndReport(context, where: where, items: entries);
 }
 
 /// D6:相册资产展示名(跳过清单用;仅同步 title,兜底 `IMG_<id>`)。
@@ -88,6 +121,43 @@ Future<void> _pickFromAlbum(
 /// 文案重构 items 契约),展示名与上传名可能不同,属已知取舍,勿当 bug 改。
 String _albumDisplayName(AssetEntity e) =>
     sanitizeUploadName(e.title ?? 'IMG_${e.id}', fallback: 'IMG_${e.id}');
+
+/// F4:iOS 单个入伍候选预解析(复用 [_enqueueAlbumAsset] 的分支,入伍后免
+/// 重复解析):live → .livp 包 bytes 轨;其余 → originFile + 真名 path 轨。
+/// 失败抛出由调用方落 leftover(iCloud 未下载/原文件不可读不阻断整批);
+/// contentType/totalBytes 按 EnrollItem 必填口径补齐(与旧轨同式,勿分叉)。
+Future<EnrollItem> _resolveEnrollCandidate(
+  AssetEntity e, {
+  required String folderId,
+  required String where,
+}) async {
+  final live = AlbumService.isSupported && e.isLivePhoto;
+  if (live) {
+    // 现役实况链路:打包 .livp;扩展名恒 .livp,借真名做上传名与 zip 内条目基名
+    final r = await resolveAlbumUploadName(e);
+    final base = LivpService.baseNameOf(r.filename, 'IMG_${e.id}');
+    final bytes = await AlbumService.entityToLivp(e, baseName: base);
+    return EnrollItem(
+      folderId: folderId,
+      where: where,
+      filename: '$base.livp',
+      contentType: uploadContentTypeFor('$base.livp'),
+      totalBytes: bytes.length,
+      bytes: bytes,
+    );
+  }
+  final f = await e.originFile;
+  if (f == null) throw StateError('读取原文件失败 asset=${e.id}');
+  final r = await resolveAlbumUploadName(e, originPath: f.path);
+  return EnrollItem(
+    folderId: folderId,
+    where: where,
+    filename: r.filename,
+    contentType: uploadContentTypeFor(r.filename, override: r.contentType),
+    totalBytes: await File(f.path).length(),
+    path: f.path,
+  );
+}
 
 /// D6 接线缝(相册/文件两路汇总位共用;@visibleForTesting 供用例直打):
 /// 带名批量入队([enqueueBatchNamed],P1-1 单点失败不中断、失败项记文件名
@@ -246,8 +316,8 @@ Future<void> _enqueueAlbumAsset(
 }
 
 /// 文件多选直传(any:livp 无注册 Mime,custom 过滤会抛,现役钉子)。
-/// 逐项入队收进 [enqueueNamedBatchAndReport](D6:带名收集,P1-1 同款
-/// 单点失败不中断),完事汇总 toast(有跳过带「查看」)。
+/// iOS 先组入伍候选走过渡页(F4;无本地 path 的文件留旧轨逐项报错),其余
+/// 逐项入队收进 [enqueueNamedBatchAndReport](D6 单点失败不中断)+ 汇总 toast。
 Future<void> _pickFiles(
   BuildContext context, {
   required String folderId,
@@ -256,17 +326,14 @@ Future<void> _pickFiles(
   final files = await _pickPlatformFiles(context);
   if (files.isEmpty) return; // 用户取消:不算上传
   if (!context.mounted) return;
-  await enqueueNamedBatchAndReport(
-    context,
-    where: where,
-    items: files.map(
-      (f) => (
+  // 旧轨闭包先统一构建(入伍 leftover 与旧流程复用同一份,与 files 同序)
+  final entries = <(String, Future<void> Function())>[
+    for (final f in files)
+      (
         sanitizeUploadName(f.name),
         () async {
           final p = f.path;
-          if (p == null) {
-            throw StateError('无本地路径 file=${f.name}');
-          }
+          if (p == null) throw StateError('无本地路径 file=${f.name}');
           await enqueueLocalUpload(
             folderId: folderId,
             where: where,
@@ -275,8 +342,42 @@ Future<void> _pickFiles(
           );
         },
       ),
-    ),
+  ];
+  // F4/A9:仅 iOS 组入伍候选(恒 path 轨;Android/桌面零额外处理,零变化)
+  final items = <EnrollItem>[];
+  final leftovers = <(String, Future<void> Function())>[];
+  if (Platform.isIOS) {
+    for (var i = 0; i < files.length; i++) {
+      final p = files[i].path;
+      if (p == null) {
+        leftovers.add(entries[i]); // 无本地路径:不入伍候选,留旧轨报错
+      } else {
+        items.add(
+          EnrollItem(
+            folderId: folderId,
+            where: where,
+            filename: entries[i].$1,
+            contentType: uploadContentTypeFor(entries[i].$1),
+            totalBytes: await File(p).length(),
+            path: p,
+          ),
+        );
+      }
+    }
+  }
+  if (!context.mounted) return; // 预解析等待期可能已离页(不入队不上报)
+  final enrolled = await runEnrollIfIOS(
+    context,
+    folderId: folderId,
+    where: where,
+    items: items,
   );
+  if (!context.mounted) return; // 过渡页等待期可能已离页
+  if (enrolled != null) {
+    await finishEnrolled(context, enrolled, items, leftovers, where);
+    return;
+  }
+  await enqueueNamedBatchAndReport(context, where: where, items: entries);
 }
 
 /// file_picker 选择(用户取消返回空;选择器失败补 toast 后返回空——
