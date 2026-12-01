@@ -128,8 +128,11 @@ Future<void> finishEnrolled(
           folderId: item.folderId,
           where: where,
           filename: item.filename,
+          // P0-2:loader 轨 path/bytes 双空,免源入队;totalBytes 透传估算
+          //(loader 轨=fileSize 估,真值以分片和为准;队列展示/进度分母口径)
           path: item.path,
           bytes: item.bytes,
+          totalBytes: item.totalBytes,
           contentType: item.contentType,
           enrolled: r,
         ),

@@ -155,11 +155,21 @@ Future<String> enqueueLocalUpload({
   List<int>? bytes,
   String? contentType,
   EnrollResult? enrolled, // A10/F4:iOS 入伍结果非空 → 走「收割+complete」直入队轨
+  int? totalBytes, // P0-2:enrolled 轨免源(loader 轨 path/bytes 双空),透传估算值
 }) async {
-  assert((path == null) != (bytes == null), 'path / bytes 必须二选一');
+  // P0-2:enrolled 轨免源——分片已在系统后台会话,worker 只收割+complete,
+  // 断言放行 path/bytes 双空;totalBytes 由调用方透传(loader 轨=fileSize 估算,
+  // 真值以分片和为准;队列展示/进度分母即本值,进度按句柄收割推进不受影响)。
+  assert(
+    (path == null) != (bytes == null) || enrolled != null,
+    'path / bytes 必须二选一(仅 enrolled 轨可双空)',
+  );
   final api = session.api!;
   final type = uploadContentTypeFor(filename, override: contentType);
-  final totalBytes = bytes != null ? bytes.length : await File(path!).length();
+  final resolvedTotal =
+      totalBytes ??
+      bytes?.length ??
+      (path != null ? await File(path).length() : 0);
   // req 声明为 late:worker 闭包内引用 req 自身字段(create 成功桥接用),
   // 运行期必已构造并入队(队列包装层已就位)——late 豁免定值赋值检查,且
   // worker 由 enqueue 启动,物理上不可能早于赋值执行。
@@ -168,7 +178,7 @@ Future<String> enqueueLocalUpload({
     kind: TransferKind.upload,
     filename: filename,
     where: where,
-    totalBytes: totalBytes,
+    totalBytes: resolvedTotal,
     // A5:对账按 folder 定位失效面(并行包加字段,构造传入)
     folderId: folderId,
     onSessionCreated: (s) => AppLog.info(
@@ -206,7 +216,7 @@ Future<String> enqueueLocalUpload({
             }
             final result = await h.result;
             parts.add({'PartNumber': h.partNumber, 'ETag': result.etag});
-            done = (done + MsApi.partSize).clamp(0, totalBytes);
+            done = (done + MsApi.partSize).clamp(0, resolvedTotal);
             onProgress(done);
           }
           await uploadApi.completeEnrolled(
