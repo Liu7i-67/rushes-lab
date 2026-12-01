@@ -10,6 +10,7 @@ import 'package:dio/dio.dart';
 import '../../models/models.dart';
 import 'assets_upload_api.dart';
 import 'ms_api.dart';
+import 'upload_status_api.dart';
 
 export 'assets_upload_api.dart'
     show UploadAmbiguousException, completeResponseLost;
@@ -70,6 +71,51 @@ class AssetsApi {
   /// 语义见 [AssetsUploadApi.abortUpload]。
   Future<void> abortUpload(String uploadId, String bucket, String key) =>
       _upload.abortUpload(uploadId, bucket, key);
+
+  /// 批量签名(feat/ios-bg-enqueue F1b,§5.1;A3 入伍编排走此入口):
+  /// [start]..[start]+[count]-1 片一次签名,urls 按 part_number 升序。
+  /// 语义见 [AssetsUploadApi.signPartsBatch]。
+  Future<List<String>> signPartsBatch({
+    required String uploadId,
+    required String bucket,
+    required String key,
+    required int start,
+    required int count,
+    CancelToken? cancelToken,
+  }) => _upload.signPartsBatch(
+    uploadId: uploadId,
+    bucket: bucket,
+    key: key,
+    start: start,
+    count: count,
+    cancelToken: cancelToken,
+  );
+
+  /// 会话状态查询(feat/ios-bg-enqueue §5.3 对账;A5b 回前台对账走此入口)。
+  /// 三态语义见 [AssetsUploadApi.uploadStatus] / upload_status_api.dart。
+  Future<UploadStatus> uploadStatus({
+    required String uploadId,
+    required String bucket,
+    required String key,
+  }) => _upload.uploadStatus(uploadId: uploadId, bucket: bucket, key: key);
+
+  /// 完成已入伍会话(feat/ios-bg-enqueue F2;A3 入伍编排/A5 对账走此入口)。
+  /// 幂等/响应丢失对账语义见 [AssetsUploadApi.completeEnrolled]。
+  Future<Asset> completeEnrolled({
+    required String folderId,
+    required String uploadId,
+    required String bucket,
+    required String key,
+    required List<Map<String, dynamic>> parts,
+    CancelToken? cancelToken,
+  }) => _upload.completeEnrolled(
+    folderId: folderId,
+    uploadId: uploadId,
+    bucket: bucket,
+    key: key,
+    parts: parts,
+    cancelToken: cancelToken,
+  );
 
   /// 分片区间表(纯函数)→ [AssetsUploadApi.partRanges]。
   static List<(int, int, int)> partRanges(int size, int partSize) =>

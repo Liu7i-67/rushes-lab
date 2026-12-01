@@ -9,6 +9,8 @@
 /// - feat/ios-bg-upload F5 起追加可空会话三元组 uploadId/uploadBucket/
 ///   uploadKey(仅非 null 写入,缺失键=旧快照兼容),供「进程中断」恢复时
 ///   尽力 abort 服务端 multipart 会话(D6 对账);恢复中断口径不变。
+/// - feat/ios-bg-enqueue A8 起追加可空 enrolledParts(iOS 全量入伍的已
+///   入队分片数);仅非 null 写入,缺失键=null=旧快照兼容,口径同三元组。
 /// - 写入时机=入队/状态变化(队列侧去抖合并,高频进度回调不写盘,进度字段
 ///   只在状态变化点落当时值,收尾即终值)。
 /// - 启动恢复=终态(done/failed/canceled)原样还原;非终态(queued/running)
@@ -63,6 +65,9 @@ String encodeTasks(List<TransferTask> tasks) {
           if (t.uploadId != null) 'uploadId': t.uploadId,
           if (t.uploadBucket != null) 'uploadBucket': t.uploadBucket,
           if (t.uploadKey != null) 'uploadKey': t.uploadKey,
+          // A8(feat/ios-bg-enqueue):已入伍分片数(iOS 全量入队),仅非
+          // null 写入(缺失键=旧快照兼容,口径同会话三元组)
+          if (t.enrolledParts != null) 'enrolledParts': t.enrolledParts,
         },
       )
       .toList();
@@ -94,6 +99,8 @@ List<TransferTask>? decodeTasks(String raw) {
         uploadId: map['uploadId'] as String?,
         uploadBucket: map['uploadBucket'] as String?,
         uploadKey: map['uploadKey'] as String?,
+        // A8:入伍分片数缺失=null(旧快照兼容,读取口径同会话三元组)
+        enrolledParts: (map['enrolledParts'] as num?)?.toInt(),
       );
       if (!status.isTerminal) {
         task

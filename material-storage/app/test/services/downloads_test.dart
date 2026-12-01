@@ -181,11 +181,14 @@ void main() {
       expect(q.byId(id)!.status, TransferStatus.done);
       expect(q.byId(id)!.kind, TransferKind.download);
       expect(q.byId(id)!.doneBytes, 4, reason: '进度回传入队:终态满格');
-      expect(
-        await File(rec.fetches.single).exists(),
-        isFalse,
-        reason: '落盘成功后删临时文件',
-      );
+      // P2:与重试用例同竞态 —— temp.delete() 是 fire-and-forget
+      // (legacy_download.dart:110 .ignore()),settle 后有界轮询等删除落盘
+      var gone = false;
+      for (var i = 0; i < 50 && !gone; i++) {
+        gone = !await File(rec.fetches.single).exists();
+        if (!gone) await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(gone, isTrue, reason: '落盘成功后删临时文件');
       expect(rec.toasts.single, contains('已存入相册'));
       expect(rec.toasts.single, contains('Download/浣花视界'));
     });
@@ -267,11 +270,14 @@ void main() {
       expect(q.byId(newId)!.status, TransferStatus.done);
       expect(rec.fetches.length, 2, reason: '重试=重新下载');
       expect(rec.links.length, 2);
-      expect(
-        await File(rec.fetches.last).exists(),
-        isFalse,
-        reason: '重试成功后临时删除',
-      );
+      // P2:删除发生在任务 settle 之后的异步链上(temp.delete().ignore(),
+      // legacy_download.dart:110 fire-and-forget),有界轮询消竞态(全量负载下偶发红)
+      var gone = false;
+      for (var i = 0; i < 50 && !gone; i++) {
+        gone = !await File(rec.fetches.last).exists();
+        if (!gone) await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(gone, isTrue, reason: '重试成功后临时删除');
       expect(await File(rec.fetches.first).exists(), isTrue, reason: '首败临时仍保留');
     });
 

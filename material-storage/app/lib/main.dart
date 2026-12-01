@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import 'app.dart';
+import 'core/api/assets_upload_api.dart' show AssetsUploadApi;
 import 'core/error_boundary.dart';
 import 'core/error_report/error_report_controller.dart';
 import 'core/maintenance/banner_controller.dart';
@@ -20,7 +21,10 @@ import 'core/thumb_pipeline.dart';
 import 'core/thumbnail_cache.dart';
 import 'core/transfers/bg_part_put_channel.dart';
 import 'core/transfers/transfer_queue.dart';
+import 'core/transfers/upload_reconcile.dart' show UploadReconciler;
+import 'features/assets/upload_sheet.dart' show notifyUploadSuccess;
 import 'services/app_log.dart';
+import 'services/ios_bg_task.dart';
 import 'services/notifier.dart';
 import 'services/transfer_foreground.dart';
 import 'theme/theme_controller.dart';
@@ -72,6 +76,15 @@ void _wireInterruptedAbortOnSessionReady() {
       if (api == null) return; // 会话已清:尽力 abort 跳过
       await api.assets.abortUpload(uploadId, bucket, key);
     });
+    // P0-1:回前台对账器生产接线(A5b resumed 链路的必经入口;uploadApi 走
+    // AssetsUploadApi 薄封装,与入伍编排同式;folderIdOf 复用队列桥接——
+    // 恢复的历史任务缺 folderId → 对账侧空串跳过补 complete)
+    TransferQueue.I.setReconciler(
+      UploadReconciler(
+        uploadApi: AssetsUploadApi(session.api!),
+        folderIdOf: TransferQueue.I.reconcileFolderIdOf,
+      ),
+    );
   });
 }
 
@@ -107,13 +120,20 @@ Future<void> main() async {
   // transfers.json)并恢复历史记录(终态原样/非终态标「进程中断」;存储打开
   // 失败如测试环境无插件通道,静默降级仅内存)
   TransferQueue.I.attachDefaultStore().ignore();
+  // F3/A5(2026-12-01 ios-bg-enqueue):resumed → 对账挂载(回前台静默补完,
+  // G4);对账把任务置 done 后失效宫格缓存(与入队成功同口径)
+  TransferQueue.I.onReconciledDone = (folderId) =>
+      notifyUploadSuccess(folderId);
+  TransferQueue.I.attachLifecycle();
   // iOS 后台持续上传(feat/ios-bg-upload 包 D 接线):
   // - F2/F6:iOS 初始化 bg 分片上传通道(幂等:注册状态回调 + 清残留分片
   //   临时目录);非 iOS 平台不触达,dio 通道行为不变;
   // - F5/D6:「进程中断恢复尽力 abort 服务端会话」两平台通用(session 就绪
   //   后接线,见 _wireInterruptedAbortOnSessionReady 注)。
+  // - F5/D3:beginBackgroundTask 桥(入伍期切后台续命,仅 iOS)。
   if (!kIsWeb && Platform.isIOS) {
     BgPartPutChannel.ensureInit().ignore(); // 失败静默(put 时幂等重试,降级哲学同 R4d)
+    IosBgTask.install();
   }
   _wireInterruptedAbortOnSessionReady();
   // 包 B(app-polish-3):缩略图位图磁盘缓存目录就绪(建目录 + 150MB LRU 清理),

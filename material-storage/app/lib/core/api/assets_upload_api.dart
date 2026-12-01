@@ -20,6 +20,9 @@
 /// 仅「请求必未达」的瞬态连接错误重试,状态码分支/进度回调时机/协议钉子
 /// 一律不动;complete 仍守 §4.1(connectionError/receiveTimeout →
 /// UploadAmbiguousException 禁自动重传)。
+///
+/// feat/ios-bg-enqueue A1:上传四请求 noErrorReport(F1);complete 幂等对账
+/// (F2,丢失先查 status);新增 signPartsBatch/uploadStatus/completeEnrolled(委托 A1b)。
 library;
 
 import 'dart:io';
@@ -32,15 +35,15 @@ import '../../models/models.dart';
 import '../transfers/part_put_channel.dart';
 import 'ms_api.dart';
 import 'transient_retry.dart';
+import 'upload_status_api.dart';
 
 /// 预签窗口深度 K(D3):batch 通道一次预签并入队 K 片。4×16MB=64MB 窗口
 /// 在分片预签 TTL(7200s,F8)内无过期风险;挂起期间窗口内分片传输不依赖
 /// App 进程存活,唤醒/回前台后推进下一窗口。
 const int kSignAheadWindow = 4;
 
-/// 上传 complete 响应丢失(§4.1 已定稿):请求可能已达后端但响应丢失,
-/// 后端 UploadUrlRequest 无幂等键无法查询确认 → 任务标 failed 并提示
-/// 「可能已上传,请先在素材列表核实」,禁止自动重传造成重复资产。
+/// 上传 complete 响应丢失(§4.1 已定稿):请求可能已达后端但响应丢失且无法
+/// 查询确认 → 任务标 failed 提示核实,禁自动重传;P2-8:gone 不再落此兜底。
 class UploadAmbiguousException implements Exception {
   UploadAmbiguousException(this.cause);
 
@@ -57,8 +60,7 @@ class UploadAmbiguousException implements Exception {
 /// (receiveTimeout/connectionError)∪ unknown 下的传输断裂
 /// (HttpException/SocketException——跳板机链路实测「Connection closed
 /// while receiving data」落 unknown,语义同为响应丢失,fail-safe 提示
-/// 核实优于误标失败诱发重复上传)。connectionTimeout=连接未建立、请求
-/// 必未达;cancel=用户取消,两者不算。
+/// 核实优于误标失败诱发重复上传)。connectionTimeout=连接未建立、请求必未达;cancel=用户取消,两者不算。
 bool completeResponseLost(DioException e) {
   final transportBroken =
       e.error is HttpException || e.error is SocketException;
@@ -250,6 +252,7 @@ class AssetsUploadApi {
         () => _api.http.delete(
           '/api/v1/assets/uploads/$uploadId',
           queryParameters: {'bucket': bucket, 'key': key},
+          options: Options(extra: const {'noErrorReport': true}),
         ),
         retryMayHaveArrived: true,
         sleep: sleep,
@@ -282,6 +285,7 @@ class AssetsUploadApi {
           'content_type': contentType,
           'size_bytes': sizeBytes,
         },
+        options: Options(extra: const {'noErrorReport': true}),
         cancelToken: cancelToken,
       ),
       retryMayHaveArrived: true,
@@ -297,35 +301,54 @@ class AssetsUploadApi {
     );
   }
 
-  /// 分片签名 GET(sign → url),失败透传 [_api.err] 中文兜底。
-  /// 重试:retryMayHaveArrived=true——无状态 GET,任何连接类错误重试都安全。
+  /// 分片签名 GET(实现挪 upload_status_api.dart [signPart] 腾行数,_putParts 零变化)。
   Future<String> _signPart(
     String uploadId,
     int n,
     String bucket,
     String key,
     CancelToken? cancelToken,
-  ) async {
-    final sign = await withTransientRetry(
-      () => _api.http.get(
-        '/api/v1/assets/uploads/$uploadId/parts/$n',
-        queryParameters: {'bucket': bucket, 'key': key},
-        cancelToken: cancelToken,
-      ),
-      retryMayHaveArrived: true,
-      sleep: sleep,
-      cancelToken: cancelToken,
-    );
-    if (sign.statusCode != 200) throw _api.err(sign, '分片签名失败');
-    return (sign.data as Map<String, dynamic>)['url'] as String;
-  }
+  ) => signPart(_api, uploadId, n, bucket, key, cancelToken, sleep: sleep);
 
-  /// complete 步骤(两轨共用):含响应丢失分类([UploadAmbiguousException])
-  /// 与 4xx detail 透传,语义与拆分前逐行一致。
-  /// 重试:retryMayHaveArrived=false → 仅 connectionTimeout(连接未建立、
-  /// 请求必未达)可重试;connectionError/receiveTimeout 仍走既有
-  /// completeResponseLost → UploadAmbiguousException 禁自动重传(§4.1 不回退,
-  /// 异常在本方法内转换,重试层见非 DioException 直接上抛)。
+  /// 批量签名(F1b,§5.1,A3 入伍编排用):[start]..[start]+[count]-1 片一次请求。
+  Future<List<String>> signPartsBatch({
+    required String uploadId,
+    required String bucket,
+    required String key,
+    required int start,
+    required int count,
+    CancelToken? cancelToken,
+  }) => signPartsUrls(_api, uploadId, bucket, key, start, count, cancelToken);
+
+  /// 会话状态查询(§5.3 对账;见 [fetchUploadStatus],F2/A5b 共用)。
+  Future<UploadStatus> uploadStatus({
+    required String uploadId,
+    required String bucket,
+    required String key,
+  }) => fetchUploadStatus(_api, uploadId: uploadId, bucket: bucket, key: key);
+
+  /// 完成已入伍会话(A3 入伍编排/A5 对账调用):parts 由调用方给全
+  /// (status.parts 映射或句柄收割),幂等/响应丢失对账语义与 _completeSession
+  /// 同源(F2,attempt=0 起步)。
+  Future<Asset> completeEnrolled({
+    required String folderId,
+    required String uploadId,
+    required String bucket,
+    required String key,
+    required List<Map<String, dynamic>> parts,
+    CancelToken? cancelToken,
+  }) => _completeSession(
+    folderId: folderId,
+    uploadId: uploadId,
+    bucket: bucket,
+    key: key,
+    parts: parts,
+    cancelToken: cancelToken,
+  );
+
+  /// complete 步骤(两轨共用):响应丢失对账(F2)+ 4xx detail 透传。重试:
+  /// retryMayHaveArrived=true(§5.2 幂等,连接类重发安全);丢失先查 status:
+  /// 外层 status=open 重发至多 attempt<3 轮 × 内层 withTransientRetry 3 次 = 至多 12 次 complete POST + 4 次 status GET 后判 UploadAmbiguous(有界,极端网络下的上限)。
   Future<Asset> _completeSession({
     required String folderId,
     required String uploadId,
@@ -333,6 +356,7 @@ class AssetsUploadApi {
     required String key,
     required List<Map<String, dynamic>> parts,
     CancelToken? cancelToken,
+    int attempt = 0,
   }) async {
     Response<dynamic> done;
     try {
@@ -346,15 +370,40 @@ class AssetsUploadApi {
             'key': key,
             'parts': parts,
           },
+          options: Options(extra: const {'noErrorReport': true}),
           cancelToken: cancelToken,
         ),
-        retryMayHaveArrived: false,
+        retryMayHaveArrived: true,
         sleep: sleep,
         cancelToken: cancelToken,
       );
     } on DioException catch (e) {
-      if (completeResponseLost(e)) throw UploadAmbiguousException(e);
-      rethrow;
+      // F2(§5.2):丢失先查 status 对账:completed=取 asset 成功;open=幂等重发
+      // (attempt<3 封顶);gone=P2-8 普通失败(见下);余 → §4.1 兜底判死。
+      if (!completeResponseLost(e)) rethrow;
+      final UploadStatus st;
+      try {
+        st = await uploadStatus(uploadId: uploadId, bucket: bucket, key: key);
+      } catch (_) {
+        throw UploadAmbiguousException(e);
+      }
+      final a = st.asset;
+      if (st.state == UploadState.completed && a != null) return a;
+      if (st.state == UploadState.open && attempt < 3) {
+        return _completeSession(
+          folderId: folderId,
+          uploadId: uploadId,
+          bucket: bucket,
+          key: key,
+          parts: parts,
+          cancelToken: cancelToken,
+          attempt: attempt + 1,
+        );
+      }
+      // P2-8:gone=确定未入库(会话死且无资产,非「可能已上传」)→ 普通失败直显可重试;catch abort 幂等无害。
+      throw st.state == UploadState.gone
+          ? ApiException(409, '上传会话已失效,请重新上传')
+          : UploadAmbiguousException(e);
     }
     if (done.statusCode != 200) throw _api.err(done, '完成上传失败');
     return Asset.fromJson(done.data as Map<String, dynamic>);

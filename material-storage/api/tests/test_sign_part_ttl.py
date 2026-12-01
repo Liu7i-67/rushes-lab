@@ -3,11 +3,12 @@
 策略分两层(离线单测,不连 DB / OpenFGA / MinIO;基建与直调范式参照
 test_dynamic_presign_host.py):
 
-  - settings 层:默认值断言 —— presigned_part_ttl_seconds=7200(本次新增,
-    仅分片 PUT 签名用),并守护 presigned_normal_ttl_seconds 仍为 900
-    (下载/缩略图共享 TTL 不随本次放宽,决策 D5);
+  - settings 层:默认值断言 —— presigned_part_ttl_seconds=21600(初版 F8 为
+    7200,2026-12-01 方案 §5.4/D10 调 21600 支撑 iOS 后台全量入队,env 仍可
+    覆盖),并守护 presigned_normal_ttl_seconds 仍为 900(下载/缩略图共享
+    TTL 不随本次放宽);
   - router 层:直调 sign_part endpoint(stub 依赖,绕过 Depends,同文件
-    share resolve 直调同款),断言返回 expires_in=7200 且该值原样透传
+    share resolve 直调同款),断言返回 expires_in=21600 且该值原样透传
     presign.sign_part_url 的 expires_seconds —— 端点内两处必须同源同值。
 
 普通下载侧(assets.py 下载 link,assets.py:1612)不得随本次改动:其 900
@@ -97,10 +98,11 @@ class RecordingPresign:
 
 
 # ─── settings 默认值(F8)──────────────────────────────────────────────────────
-def test_settings_default_part_ttl_is_7200() -> None:
-    """F8:presigned_part_ttl_seconds 默认 7200(env PRESIGNED_PART_TTL_SECONDS
-    可覆盖;与相邻 presigned_* 字段同走 BaseSettings 大写蛇形映射,无特殊配置)。"""
-    assert mk_settings().presigned_part_ttl_seconds == 7200
+def test_settings_default_part_ttl_is_21600() -> None:
+    """F8 + 2026-12-01 §5.4/D10(S-T13):presigned_part_ttl_seconds 默认由
+    7200 调 21600(env PRESIGNED_PART_TTL_SECONDS 仍可覆盖;与相邻 presigned_*
+    字段同走 BaseSettings 大写蛇形映射,无特殊配置)。"""
+    assert mk_settings().presigned_part_ttl_seconds == 21600
 
 
 def test_settings_default_normal_ttl_still_900() -> None:
@@ -109,11 +111,11 @@ def test_settings_default_normal_ttl_still_900() -> None:
 
 
 # ─── sign_part 端点(F8 / §6)──────────────────────────────────────────────────
-async def test_sign_part_returns_and_passes_part_ttl_7200(
+async def test_sign_part_returns_and_passes_part_ttl_21600(
     monkeypatch: Any,
 ) -> None:
-    """F8 / §6:sign_part 返回 expires_in=7200,且同一 7200 原样进
-    sign_part_url 的 expires_seconds(端点内两处同源;url 透传不变)。"""
+    """F8 / §6 + 2026-12-01 §5.4/D10:sign_part 返回 expires_in=21600,且同一
+    21600 原样进 sign_part_url 的 expires_seconds(端点内两处同源;url 透传不变)。"""
     settings = mk_settings()
     monkeypatch.setattr("app.routers.assets.get_settings", lambda: settings)
     presign = RecordingPresign()
@@ -128,11 +130,11 @@ async def test_sign_part_returns_and_passes_part_ttl_7200(
         user=SimpleNamespace(id=uuid.uuid4()),  # 端点体不读 user,仅占位满足签名
     )
 
-    assert out.expires_in == 7200
+    assert out.expires_in == 21600
     assert out.url == "https://minio.example/ms-proj/folder-a/a.mp4?X-Amz-Signature=fake"
     assert len(presign.calls) == 1
     call = presign.calls[0]
-    assert call["expires_seconds"] == 7200
+    assert call["expires_seconds"] == 21600
     assert call["bucket"] == "ms-proj"
     assert call["key"] == "folder-a/a.mp4"
     assert call["upload_id"] == "upload-1"

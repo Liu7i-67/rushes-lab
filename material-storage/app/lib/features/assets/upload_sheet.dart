@@ -1,21 +1,28 @@
 /// 上传入队主体(upload_sheet;选择器与面板见 upload_pick.dart):
 /// - filename 净化/批量入队纯循环/汇总文案(可单测);
 /// - enqueueLocalUpload:相册/文件两路汇合点(bytes 小包轨 / path 流式轨),
-///   worker 内桥接上传会话三元组给队列(feat/ios-bg-upload F5);
+///   worker 内桥接上传会话三元组给队列(feat/ios-bg-upload F5);`enrolled:`
+///   入伍直入队轨(2026-12-01 ios-bg-enqueue A10/F4):分片已在入伍期全部
+///   入系统后台会话,worker 免 create/sign/PUT,只收割 etag → complete;
 /// - 跳过明细收集与汇总 toast。
 /// 空态引导/跳过清单已拆到 upload_guide.dart,进度胶囊拆到
 /// upload_progress_pill.dart;此处 export 保持既有公开 API 不变。
 library;
 
+import 'dart:async' show unawaited;
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../../core/api/assets_upload_api.dart' show AssetsUploadApi;
 import '../../core/api/content_types.dart';
+import '../../core/api/ms_api.dart' show MsApi;
 import '../../core/refresh_bus.dart';
 import '../../core/session.dart';
+import '../../core/transfers/part_put_channel.dart' show createPartPutChannel;
 import '../../core/transfers/transfer_queue.dart';
 import '../../core/transfers/transfer_task.dart';
+import '../../core/transfers/upload_enroller.dart' show EnrollResult;
 import '../../services/app_log.dart';
 import '../../services/livp.dart';
 import '../../widgets/toast.dart';
@@ -148,11 +155,23 @@ Future<String> enqueueLocalUpload({
   String? path,
   List<int>? bytes,
   String? contentType,
+  EnrollResult? enrolled, // A10/F4:iOS 入伍结果非空 → 走「收割+complete」直入队轨
+  // P0-2:enrolled 轨免源(loader 轨 path/bytes 双空);P2-10:入伍真值
+  int? totalBytes,
 }) async {
-  assert((path == null) != (bytes == null), 'path / bytes 必须二选一');
+  // P0-2:enrolled 轨免源——分片已在系统后台会话,worker 只收割+complete,
+  // 断言放行 path/bytes 双空;totalBytes 由调用方透传(P2-10:入伍真值
+  // EnrollResult.totalBytesReal;队列展示/进度分母即本值,进度按句柄收割推进)。
+  assert(
+    (path == null) != (bytes == null) || enrolled != null,
+    'path / bytes 必须二选一(仅 enrolled 轨可双空)',
+  );
   final api = session.api!;
   final type = uploadContentTypeFor(filename, override: contentType);
-  final totalBytes = bytes != null ? bytes.length : await File(path!).length();
+  final resolvedTotal =
+      totalBytes ??
+      bytes?.length ??
+      (path != null ? await File(path).length() : 0);
   // req 声明为 late:worker 闭包内引用 req 自身字段(create 成功桥接用),
   // 运行期必已构造并入队(队列包装层已就位)——late 豁免定值赋值检查,且
   // worker 由 enqueue 启动,物理上不可能早于赋值执行。
@@ -161,10 +180,81 @@ Future<String> enqueueLocalUpload({
     kind: TransferKind.upload,
     filename: filename,
     where: where,
-    totalBytes: totalBytes,
-    onSessionCreated: (s) =>
-        AppLog.info('upload', '上传会话已建立:$filename uploadId=${s.uploadId}'),
+    totalBytes: resolvedTotal,
+    // A5:对账按 folder 定位失效面(并行包加字段,构造传入)
+    folderId: folderId,
+    onSessionCreated: (s) => AppLog.info(
+      'upload',
+      enrolled != null
+          ? '入伍会话桥接:$filename uploadId=${s.uploadId}'
+          : '上传会话已建立:$filename uploadId=${s.uploadId}',
+    ),
     worker: (onProgress, token) async {
+      // ── 入伍直入队轨(A10/F4/G2):enrolled 非空时,分片已在入伍期全部
+      // 入系统后台会话(不依赖 Dart 存活),worker 免 create/sign/PUT,只做
+      // 「收割 etag → complete」。会话三元组起手即桥接:队列包装层写回 task
+      // 三字段并入快照,语义对齐旧轨 create 成功桥接(F5)。
+      if (enrolled != null) {
+        req.onSessionCreated?.call(
+          TransferUploadSession(
+            uploadId: enrolled.uploadId,
+            bucket: enrolled.bucket,
+            key: enrolled.key,
+          ),
+        );
+        // P2-6:队列 token → 入伍 token 取消桥接——原生分片挂在入伍期 sheet
+        // 的 token 名下,队列 token 的 cancelForToken 对其恒 no-op;桥接后
+        // 用户在队列里取消已入伍任务 → 原生在途分片真被取消(不再白占后台
+        // 带宽,bg 通道凭 token→taskId 映射联动),下方清理处
+        // cancelForToken(enrolled.cancelToken) 随之真实生效。
+        unawaited(token.whenCancel.then((_) => enrolled.cancelToken.cancel()));
+        // 同工厂取通道:iOS 命中 bg 通道进程级单例(与入伍期 enroller 同实例);
+        // completeEnrolled/abortUpload 走 AssetsUploadApi(与 A5b 对账同入口)
+        final channel = createPartPutChannel(presignedHttp: api.presignedHttp);
+        final uploadApi = AssetsUploadApi(api);
+        try {
+          final parts = <Map<String, dynamic>>[];
+          var done = 0;
+          // 逐片收割:底层传输已并发在系统会话里,此处仅按序等终态拿 etag
+          // (凭 PartHandle.result 直收,不经通道方法,免能力接口收窄);
+          // 每完成一片推进字节进度(满片 +partSize,末片 clamp 收口)。
+          for (final h in enrolled.handles) {
+            if (token.isCancelled) {
+              throw token.cancelError ?? StateError('用户取消');
+            }
+            final result = await h.result;
+            parts.add({'PartNumber': h.partNumber, 'ETag': result.etag});
+            done = (done + MsApi.partSize).clamp(0, resolvedTotal);
+            onProgress(done);
+          }
+          await uploadApi.completeEnrolled(
+            folderId: folderId,
+            uploadId: enrolled.uploadId,
+            bucket: enrolled.bucket,
+            key: enrolled.key,
+            parts: parts,
+          );
+          AppLog.info('upload', '✓ 已上传:$filename → $where');
+          notifyUploadSuccess(folderId);
+        } catch (e) {
+          // 失败/取消:尽力 abort 服务端会话 + 联动取消在途原生分片 + 清
+          // 会话临时目录(语义对齐旧轨 catch:abort 不挂 token,失败不阻塞)
+          await uploadApi.abortUpload(
+            enrolled.uploadId,
+            enrolled.bucket,
+            enrolled.key,
+          );
+          try {
+            // P2-6:对入伍 token 发联动取消(队列 token 名下无原生分片)
+            await channel.cancelForToken(enrolled.cancelToken);
+          } catch (_) {}
+          try {
+            await channel.cleanupUpload(enrolled.uploadId);
+          } catch (_) {}
+          rethrow;
+        }
+        return;
+      }
       // F5 桥接:闭包引用 req 自身字段(req 已构造完成、队列包装已就位)。
       // livp 小包轨(uploadBytes)与流式轨(uploadFile)同口径桥接。
       void bridgeSession(String uploadId, String bucket, String key) =>
@@ -197,5 +287,11 @@ Future<String> enqueueLocalUpload({
       notifyUploadSuccess(folderId);
     },
   );
-  return TransferQueue.I.enqueue(req);
+  final id = TransferQueue.I.enqueue(req);
+  // P1-2c:入伍任务补记总片数(回前台对账齐判据 expectedParts??enrolledParts
+  // 的客户端回退口径;A8 字段可变、已入快照序列化)
+  if (enrolled != null) {
+    TransferQueue.I.byId(id)?.enrolledParts = enrolled.totalParts;
+  }
+  return id;
 }

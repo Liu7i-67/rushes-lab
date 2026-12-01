@@ -547,12 +547,23 @@ def _entry_headers(host: str, xfp: str | None = None) -> dict[str, str]:
     return headers
 
 
-@pytest.fixture(scope="session")
-async def api_base() -> str:
-    """feat-ms 隔离栈可达性门控:/healthz 探测候选 base,全不通 → 整体 skip。
+# P2(2026-12-01 同族修复,对齐 test_upload_ownership):session 级 fixture 的
+# AsyncClient / 探测 socket 生命周期绑在 setup 所在 loop 上,session 末尾关
+# loop 后 teardown 再跑即 "Event loop is closed",错误记到 session 末位用例
+# 头上(谁垫底谁背锅)。降 function 级:每测新建自净;可达性**结论**缓存进
+# 模块级普通变量(str 非 loop 绑定对象)—— 首个容器级用例探测一次,后续直接
+# 读缓存跳过探测;reader/writer 是 loop 绑定对象,探测内用完即关,绝不缓存。
+_REACHABLE_API_BASE: str | None = None
+
+
+async def _probe_api_base() -> str:
+    """feat-ms 隔离栈可达性门控(单次探测,结论交 _REACHABLE_API_BASE 缓存):
+    /healthz 探测候选 base,全不通 → 整体 skip。
 
     与 test_notifications_e2e 的 DB 探测同款思路(运行环境探测而非硬编码
-    skipif),离线用例不受影响;session 级对齐 pyproject 的 session loop scope。
+    skipif),离线用例不受影响;2026-12-01 P2 同族修复起改 function 级 +
+    结论模块级缓存 —— 原 session 级 fixture 的 teardown 会落在已关 loop 上
+    ("Event loop is closed"),对齐 test_upload_ownership 的处理。
 
     栈可达 ≠ 能跑(宿主机侧稳健 skip,容器内路径保持):part 直传要在本进程
     直连 MinIO 内部端点(_upload_part 走 get_settings() +
@@ -607,9 +618,19 @@ async def api_base() -> str:
     return reachable
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
+async def api_base() -> str:
+    """feat-ms 栈可达 base(function 级;探测结论模块级缓存,详见 _probe_api_base)。"""
+    global _REACHABLE_API_BASE
+    if _REACHABLE_API_BASE is None:
+        _REACHABLE_API_BASE = await _probe_api_base()
+    return _REACHABLE_API_BASE
+
+
+@pytest.fixture
 async def client(api_base: str) -> AsyncClient:
-    """直连隔离栈真 uvicorn socket(保留 XFP→scheme 中间件改写,被测链路一环)。"""
+    """直连隔离栈真 uvicorn socket(保留 XFP→scheme 中间件改写,被测链路一环)。
+    P2:function 级 —— 每测新建 AsyncClient,async with 自净(loop 内生命周期)。"""
     async with AsyncClient(base_url=api_base, timeout=30.0) as ac:
         yield ac
 

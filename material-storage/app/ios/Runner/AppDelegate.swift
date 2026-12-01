@@ -21,5 +21,7 @@ import UserNotifications
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    // ios-bg-enqueue A2/F5:beginBackgroundTask 续命通道(入伍编排切后台续命)。
+    IosBgTask.shared.register(with: engineBridge.applicationRegistrar.messenger())
   }
 }

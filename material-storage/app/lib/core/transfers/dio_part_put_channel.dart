@@ -5,6 +5,10 @@
 ///
 /// 装配来源:MsApi.presignedHttp(独立裸 Dio,无 cookie,挂日志拦截器);
 /// 生产由 AssetsUploadApi 经工厂注入,单测可注入本地 HttpServer 形态的 Dio。
+///
+/// A7(feat/ios-bg-enqueue):apply [EnqueueOnlyDefaults] 默认实现——
+/// enqueueOnly 退化为顺序 put 包已完成句柄、resultOf 直接透传(非 iOS
+/// 不走全量入伍路径,行为零变化),本文件不写任何 override。
 library;
 
 import 'dart:typed_data';
@@ -13,7 +17,11 @@ import 'package:dio/dio.dart';
 
 import 'part_put_channel.dart';
 
-class DioPartPutChannel implements PartPutChannel {
+/// A7:挂 [EnqueueOnlyDefaults] 默认实现(退化语义),无 override;
+/// [EnqueueOnlyCapable] 接口由 mixin 的成员补齐(探测 is 检查可用)。
+class DioPartPutChannel
+    with EnqueueOnlyDefaults
+    implements PartPutChannel, EnqueueOnlyCapable {
   DioPartPutChannel(this.presignedHttp);
 
   /// 装配的裸 Dio(MsApi.presignedHttp);null 时 put 显式报错
