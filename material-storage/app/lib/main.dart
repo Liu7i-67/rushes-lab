@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import 'app.dart';
+import 'core/api/assets_upload_api.dart' show AssetsUploadApi;
 import 'core/error_boundary.dart';
 import 'core/error_report/error_report_controller.dart';
 import 'core/maintenance/banner_controller.dart';
@@ -20,6 +21,7 @@ import 'core/thumb_pipeline.dart';
 import 'core/thumbnail_cache.dart';
 import 'core/transfers/bg_part_put_channel.dart';
 import 'core/transfers/transfer_queue.dart';
+import 'core/transfers/upload_reconcile.dart' show UploadReconciler;
 import 'features/assets/upload_sheet.dart' show notifyUploadSuccess;
 import 'services/app_log.dart';
 import 'services/ios_bg_task.dart';
@@ -74,6 +76,15 @@ void _wireInterruptedAbortOnSessionReady() {
       if (api == null) return; // 会话已清:尽力 abort 跳过
       await api.assets.abortUpload(uploadId, bucket, key);
     });
+    // P0-1:回前台对账器生产接线(A5b resumed 链路的必经入口;uploadApi 走
+    // AssetsUploadApi 薄封装,与入伍编排同式;folderIdOf 复用队列桥接——
+    // 恢复的历史任务缺 folderId → 对账侧空串跳过补 complete)
+    TransferQueue.I.setReconciler(
+      UploadReconciler(
+        uploadApi: AssetsUploadApi(session.api!),
+        folderIdOf: TransferQueue.I.reconcileFolderIdOf,
+      ),
+    );
   });
 }
 

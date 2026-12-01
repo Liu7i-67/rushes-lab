@@ -268,5 +268,11 @@ Future<String> enqueueLocalUpload({
       notifyUploadSuccess(folderId);
     },
   );
-  return TransferQueue.I.enqueue(req);
+  final id = TransferQueue.I.enqueue(req);
+  // P1-2c:入伍任务补记总片数(回前台对账齐判据 expectedParts??enrolledParts
+  // 的客户端回退口径;A8 字段可变、已入快照序列化)
+  if (enrolled != null) {
+    TransferQueue.I.byId(id)?.enrolledParts = enrolled.totalParts;
+  }
+  return id;
 }

@@ -265,4 +265,71 @@ void main() {
     );
     expect(r, isNull, reason: '!Platform.isIOS → null:调用方按旧流程入队');
   });
+
+  test('P1-3: bytesLoader 惰性物化:单文件物化一次,size_bytes 与切片按实际长度', () async {
+    final (enroller, adapter, ch) = makeEnroller();
+    var loads = 0;
+    final actual = Uint8List.fromList([9, 8, 7]); // 实际 3 字节(估算 totalBytes=1)
+    final outcome = await enroller.enroll([
+      EnrollItem(
+        filename: 'lazy.livp',
+        folderId: 'f1',
+        where: '项目A/夹B',
+        contentType: 'application/zip',
+        totalBytes: 1, // 展示估算,非精确契约(pick 侧取 fileSize 估)
+        bytesLoader: () async {
+          loads++;
+          return actual;
+        },
+      ),
+    ]);
+    expect(loads, 1, reason: '单文件物化一次,用完即释(同时至多驻留一个)');
+    expect(
+      adapter.creates.single['size_bytes'],
+      3,
+      reason: '物化先于 create:size_bytes=实际长度(全链一致)',
+    );
+    expect(ch.enqueued.single.chunk, [9, 8, 7], reason: '切片按实际字节');
+    expect(outcome.enrolled.single.totalParts, 1);
+  });
+
+  test('P1-3: loader 物化抛错(iCloud 未下载)→ 单文件 failures 不中断整批,'
+      '且发生在 create 前:无会话、无 abort', () async {
+    final (enroller, adapter, ch) = makeEnroller();
+    final progress = <(int, int, String)>[];
+    final outcome = await enroller.enroll([
+      EnrollItem(
+        filename: 'lazy.livp',
+        folderId: 'f1',
+        where: '项目A/夹B',
+        contentType: 'application/zip',
+        totalBytes: 10,
+        bytesLoader: () async => throw StateError('iCloud 未下载'),
+      ),
+      item('ok.jpg', bytes: [1]),
+    ], onProgress: (d, t, c) => progress.add((d, t, c)));
+    expect(outcome.enrolled.map((r) => r.uploadId), [
+      'u1',
+    ], reason: 'loader 项未 create,ok 项为 u1');
+    expect(outcome.failures, hasLength(1));
+    expect(outcome.failures.single.$1.filename, 'lazy.livp');
+    expect(adapter.creates, hasLength(1));
+    expect(adapter.aborts, isEmpty, reason: '物化失败早于 create,无会话可 abort');
+    expect(progress.map((p) => p.$1), [1, 2], reason: '失败文件也计入 done(D9)');
+  });
+
+  test('P1-3: bytes 与 bytesLoader 互斥(构造断言)', () {
+    expect(
+      () => EnrollItem(
+        filename: 'x.livp',
+        folderId: 'f1',
+        where: '项目A/夹B',
+        contentType: 'application/zip',
+        totalBytes: 1,
+        bytes: [1],
+        bytesLoader: () async => Uint8List(0),
+      ),
+      throwsA(isA<AssertionError>()),
+    );
+  });
 }

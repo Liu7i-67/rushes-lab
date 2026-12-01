@@ -21,6 +21,7 @@ import '../../core/transfers/part_put_channel.dart' show createPartPutChannel;
 import '../../core/transfers/upload_enroller.dart'
     show EnrollBatchOutcome, EnrollItem, EnrollResult, UploadEnroller;
 import '../../services/app_log.dart';
+import '../../services/ios_bg_task.dart' show IosBgTask;
 import '../../widgets/toast.dart';
 import 'upload_sheet.dart'
     show
@@ -63,7 +64,7 @@ Future<List<(EnrollItem, EnrollResult)>?> runEnrollIfIOS(
     context,
     total: items.length,
     toast: (message) => toast(context, message),
-    run: (onProgress, token) async {
+    run: (onProgress, token) => withEnrollKeepalive(() async {
       final o = await enroller.enroll(
         items,
         cancelToken: token,
@@ -71,7 +72,7 @@ Future<List<(EnrollItem, EnrollResult)>?> runEnrollIfIOS(
       );
       outcome = o;
       return o;
-    },
+    }),
   );
   if (verdict == false) {
     if (!context.mounted) return const [];
@@ -90,6 +91,20 @@ Future<List<(EnrollItem, EnrollResult)>?> runEnrollIfIOS(
   return [
     for (var i = 0; i < o.enrolled.length; i++) (okItems[i], o.enrolled[i]),
   ];
+}
+
+/// P1-1/D3:入伍期后台续命包裹——begin 拿 taskId(null=无续命,照跑),run
+/// future settle 后 finally 立即 end(D3a:入伍完成即释放,不在传输阶段持有
+/// ——分片传输由系统 background URLSession 接管)。begin/end 失败在 IosBgTask
+/// 内部降级 no-op,绝不阻断入伍主流程。提取成函数便于 begin/end 配对直测。
+@visibleForTesting
+Future<T> withEnrollKeepalive<T>(Future<T> Function() run) async {
+  final taskId = await IosBgTask.begin();
+  try {
+    return await run();
+  } finally {
+    if (taskId != null) await IosBgTask.end(taskId);
+  }
 }
 
 /// F4/A9:入伍分支收口(upload_pick 相册/文件两路共用)——成功配对逐个转

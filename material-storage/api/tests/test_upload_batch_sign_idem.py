@@ -47,6 +47,9 @@ class FakePresign:
     def __init__(self) -> None:
         self.dead_sessions: set[str] = set()   # 已死会话(重复 complete / gone)
         self.part_calls: list[int] = []        # sign_part_url 收到的 part_number
+        self.abort_calls: list[tuple[str, str, str]] = []  # P1-2b:abort 调用记录
+        # P1-2b:剧本化分片(缺省 None 走下方默认,默认合计 = SIZE,与登记自洽)
+        self.parts_return: list[dict[str, Any]] | None = None
 
     def sign_part_url(self, bucket: str, key: str, upload_id: str, part_number: int,
                       expires_seconds: int = 0, request_base: str | None = None) -> str:
@@ -63,11 +66,16 @@ class FakePresign:
         return {"size_bytes": SIZE, "content_type": "video/mp4", "etag": "d41d8",
                 "version_id": None, "last_modified": None, "metadata": {}}
 
+    def abort_multipart_upload(self, bucket: str, key: str, upload_id: str) -> None:
+        self.abort_calls.append((bucket, key, upload_id))
+
     def list_parts(self, bucket: str, key: str, upload_id: str) -> list[dict[str, Any]]:
         if upload_id in self.dead_sessions:
             raise ClientError({"Error": {"Code": "NoSuchUpload"}}, "ListParts")
+        if self.parts_return is not None:
+            return self.parts_return
         return [{"PartNumber": 1, "Size": PART_SIZE, "ETag": '"aaa"'},
-                {"PartNumber": 2, "Size": 1024, "ETag": '"bbb"'}]
+                {"PartNumber": 2, "Size": SIZE - PART_SIZE, "ETag": '"bbb"'}]
 
 
 def mk_db(row: Any, asset: Any | None = None) -> Any:
@@ -222,7 +230,7 @@ async def test_status_open_lists_parts(ctx: Any) -> None:
     body = r.json()
     assert body["state"] == "open" and body["asset"] is None
     assert [(p["part_number"], p["size"], p["etag"]) for p in body["parts"]] == [
-        (1, PART_SIZE, '"aaa"'), (2, 1024, '"bbb"')]
+        (1, PART_SIZE, '"aaa"'), (2, SIZE - PART_SIZE, '"bbb"')]  # 默认分片合计=SIZE(P1-2b 自洽)
     assert body["expected_parts"] == 4  # ceil(50MB / 16MB)
 
 
@@ -258,3 +266,25 @@ async def test_status_requires_auth_401(monkeypatch: pytest.MonkeyPatch) -> None
 def test_presigned_part_ttl_default_6h() -> None:
     """S-T13:presigned_part_ttl_seconds 默认 7200 → 21600(6h;.env 可覆盖)。"""
     assert mk_settings().presigned_part_ttl_seconds == 21600
+
+
+async def test_complete_size_mismatch_aborts_409(ctx: Any) -> None:
+    """P1-2b:meta 在 ∧ 服务端分片字节和≠登记 size → 409 + 半成品被 abort 清场。
+    探针实证形态:对账 expectedParts=null 时只传 1/N 片补 complete,后端不再照单全收。"""
+    await seed_meta(ctx.redis)
+    ctx.presign.parts_return = [  # 2 片合计 50MB+1024 ≠ 登记 50MB(半截 + 脏分片同形)
+        {"PartNumber": 1, "Size": PART_SIZE, "ETag": '"aaa"'},
+        {"PartNumber": 2, "Size": 1024, "ETag": '"bbb"'}]
+    r = await _complete(ctx.client)
+    assert r.status_code == 409, r.text
+    assert "上传内容不完整" in r.json()["detail"]
+    assert ctx.presign.abort_calls == [(BUCKET, KEY, UPLOAD_ID)]  # 半成品已清场
+    assert not ctx.db.added  # 未落库(无半截资产)
+
+
+async def test_complete_meta_missing_degrades_pass(ctx: Any) -> None:
+    """P1-2b:meta 缺失(写失败被吞/7 天过期/Redis 逐键)→ 跳过复核照旧 200
+    (complete 正向关键路径缺证据放行,降级不阻断);且不误清场。"""
+    r = await _complete(ctx.client)  # 不 seed_meta
+    assert r.status_code == 200, r.text
+    assert ctx.presign.abort_calls == []

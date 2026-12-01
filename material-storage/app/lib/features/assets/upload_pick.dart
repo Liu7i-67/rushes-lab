@@ -8,6 +8,7 @@ library;
 
 import 'dart:async' show Completer, Timer;
 import 'dart:io' show File, Platform;
+import 'dart:typed_data' show Uint8List;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -133,17 +134,21 @@ Future<EnrollItem> _resolveEnrollCandidate(
 }) async {
   final live = AlbumService.isSupported && e.isLivePhoto;
   if (live) {
-    // 现役实况链路:打包 .livp;扩展名恒 .livp,借真名做上传名与 zip 内条目基名
+    // 现役实况链路:.livp 包 bytes 轨。P1-3 惰性:此处不物化字节(百个实况图
+    // =数百 MB 峰值驻留),loader 捕获 e+基名,入伍器单文件物化用完即释;
+    // 物化抛错(iCloud 未下载等)→ 单文件 failures,不中断整批。totalBytes 取
+    // fileSize 展示估算(入伍器物化后按实际长度 create/切片,非精确契约)。
     final r = await resolveAlbumUploadName(e);
     final base = LivpService.baseNameOf(r.filename, 'IMG_${e.id}');
-    final bytes = await AlbumService.entityToLivp(e, baseName: base);
     return EnrollItem(
       folderId: folderId,
       where: where,
       filename: '$base.livp',
       contentType: uploadContentTypeFor('$base.livp'),
-      totalBytes: bytes.length,
-      bytes: bytes,
+      totalBytes: await e.fileSize,
+      bytesLoader: () async => Uint8List.fromList(
+        await AlbumService.entityToLivp(e, baseName: base),
+      ),
     );
   }
   final f = await e.originFile;

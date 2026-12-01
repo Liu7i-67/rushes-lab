@@ -381,7 +381,32 @@ async def complete_upload(
         )
         raise HTTPException(403, "no permission to complete upload(可能权限被撤销)")
 
+    # P1-2b size 复核:会话元数据在(读得到 create 登记的 size_bytes)时,比对
+    # MinIO 服务端分片实际字节和,拦「半截文件入库」—— 客户端对账 expectedParts
+    # =null 时只传 1/N 片就补 complete 的静默数据损坏(探针实证);服务端分片和
+    # ≠登记值(脏分片多出)同被拦。meta 读失败/缺失 → 跳过复核照旧完成:
+    # complete 是正向关键路径,缺证据时放行维持现状语义、降级不阻断(与批量
+    # 签名 D5 读侧 fail-closed 刻意不同口径);size_bytes 键损坏/缺失同按无证据
+    # 放行,绝不因复核自身缺料把正常上传打 409/500。
+    meta = await get_upload_meta(_upload_redis(request), upload_id)
+    size_registered = meta.get("size_bytes") if meta else None
     try:
+        if isinstance(size_registered, int):
+            # list_parts 抛 NoSuchUpload 不在此新造文案:自然落本 try 的既有
+            # ClientError 分支,由幂等判定接手(重复 complete 场景)
+            parts_srv = await asyncio.to_thread(
+                presign.list_parts, payload.bucket, payload.key, upload_id,
+            )
+            if sum(p["Size"] for p in parts_srv) != size_registered:
+                # 半成品清场(同步 boto3 → to_thread 铁律);归属键/元数据键
+                # 不在此动 —— 409 后客户端走 abort 端点幂等清理,既有删除
+                # 顺序(_release_upload_owner / delete_upload_meta)不受影响
+                await asyncio.to_thread(
+                    presign.abort_multipart_upload, payload.bucket, payload.key, upload_id,
+                )
+                raise HTTPException(
+                    409, "上传内容不完整(大小与会话登记不符),请重新上传",
+                )
         # 同步 boto3 → to_thread(complete 可能秒级;8 并发不能卡死事件循环)
         result = await asyncio.to_thread(
             presign.complete_multipart_upload,

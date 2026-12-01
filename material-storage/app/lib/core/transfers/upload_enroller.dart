@@ -17,7 +17,8 @@ import '../api/assets_upload_api.dart';
 import '../api/ms_api.dart';
 import 'part_put_channel.dart';
 
-/// 入伍条目:一个待入伍的本地文件(path/bytes 轨二选一,字段均 create 透传)。
+/// 入伍条目:一个待入伍的本地文件(path / bytes / bytesLoader 三轨择一,
+/// 字段均 create 透传)。
 class EnrollItem {
   const EnrollItem({
     required this.filename,
@@ -27,7 +28,11 @@ class EnrollItem {
     required this.totalBytes,
     this.path,
     this.bytes,
-  });
+    this.bytesLoader,
+  }) : assert(
+         bytes == null || bytesLoader == null,
+         'bytes / bytesLoader 互斥(P1-3:loader 轨按需物化)',
+       );
 
   final String filename;
   final String folderId;
@@ -35,10 +40,17 @@ class EnrollItem {
   /// 所在位置显示路径:队列层建 TransferTask 用,本类不消费。
   final String where;
 
-  /// path 轨:本地文件绝对路径;bytes 轨(livp 小包):文件全量字节。
+  /// path 轨:本地文件绝对路径;bytes 轨(livp 小包):文件全量字节;
+  /// bytesLoader 轨(P1-3 惰性):物化前不驻留内存。
   final String? path;
   final List<int>? bytes;
   final String contentType;
+
+  /// bytes 惰性加载轨(P1-3):与 [bytes] 互斥。到队时逐文件物化一次——先
+  /// 物化再 create,size_bytes/分片区间一律按实际长度(全链一致),用完即释:
+  /// 同时至多驻留一个文件的字节,百个实况图不数百 MB 峰值驻留。物化抛错
+  /// (iCloud 未下载等)走单文件 failures,不中断整批。
+  final Future<Uint8List> Function()? bytesLoader;
 
   /// 声明总字节数(size_bytes 与分片区间口径;实际短于声明由后端 complete 校验报错,与 uploadFile 同语义)。
   final int totalBytes;
@@ -155,14 +167,25 @@ class UploadEnroller {
     CancelToken? token,
     List<_Session> created,
   ) async {
-    final session = await _createSession(item, token);
+    // P1-3:loader 轨先物化(单文件、用完即释),create 的 size_bytes 与分片
+    // 区间统一按实际长度(bytes/path 轨 loaded 为 null,item.totalBytes 不变);
+    // 物化抛错(iCloud 未下载等)→ 单文件 failures,不中断整批。
+    final loaded = item.bytes ?? await item.bytesLoader?.call();
+    final size = loaded?.length ?? item.totalBytes;
+    final session = await _createSession(item, token, size);
     created.add(session);
     _log('建会话成功 file=${item.filename} uploadId=${session.uploadId}');
     try {
-      final size = item.totalBytes;
       final ranges = AssetsUploadApi.partRanges(size, MsApi.partSize);
       final urls = await _signAll(session, ranges.length, token);
-      final handles = await _enqueueAll(item, session, urls, ranges, token);
+      final handles = await _enqueueAll(
+        item,
+        session,
+        urls,
+        ranges,
+        token,
+        loaded,
+      );
       _log('文件入伍完成 file=${item.filename} parts=${ranges.length}');
       return EnrollResult(
         uploadId: session.uploadId,
@@ -184,14 +207,19 @@ class UploadEnroller {
   /// create 步骤:POST /api/v1/assets/uploads,直接走 MsApi 主 Dio
   /// (AssetsUploadApi._createSession 私有不公开);noErrorReport=G1/F1:入伍请求
   /// 不触发全局错误报告页;不走 withTransientRetry,过渡页有进度与取消,iOS 挂起由回前台对账(A5b)兜底。
-  Future<_Session> _createSession(EnrollItem item, CancelToken? token) async {
+  /// [sizeBytes]=实际(物化)长度:loader 轨物化后取实际,bytes/path 轨=item.totalBytes。
+  Future<_Session> _createSession(
+    EnrollItem item,
+    CancelToken? token,
+    int sizeBytes,
+  ) async {
     final res = await api.http.post(
       '/api/v1/assets/uploads',
       data: {
         'folder_id': item.folderId,
         'filename': item.filename,
         'content_type': item.contentType,
-        'size_bytes': item.totalBytes,
+        'size_bytes': sizeBytes,
       },
       options: Options(extra: const {'noErrorReport': true}),
       cancelToken: token,
@@ -232,13 +260,14 @@ class UploadEnroller {
 
   /// 入队:逐片 读 chunk → enqueueOnly(每片 await 一次,通道只写临时分片文件+入原生
   /// 队列立即返回,不等传输)。path 轨 RandomAccessFile 逐片读(整文件不进内存,GB 级不 OOM);
-  /// bytes 轨切片。
+  /// bytes/bytesLoader 轨切片([loadedBytes]=loader 轨已物化字节,P1-3)。
   Future<List<PartHandle>> _enqueueAll(
     EnrollItem item,
     _Session session,
     List<String> urls,
     List<(int, int, int)> ranges,
     CancelToken? token,
+    List<int>? loadedBytes,
   ) async {
     // enqueueOnly 能力收窄(A6/A7 契约:能力不在 PartPutChannel 接口上,生产 bg/dio 通道均实现 EnqueueOnlyCapable;理论不可达,防御 fake)
     final ch = channel;
@@ -270,7 +299,7 @@ class UploadEnroller {
         await raf.close();
       }
     } else {
-      final bytes = item.bytes!;
+      final bytes = loadedBytes ?? item.bytes!; // P1-3:loader 轨=已物化字节
       for (final (n, start, end) in ranges) {
         await putOne(n, _sliceBytes(bytes, start, end));
       }
