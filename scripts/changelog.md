@@ -1,3 +1,11 @@
+## 2026-12-03
+
+- **跳板机(阿里云)公网中断 ~40 分钟事故排查定案**——15:3x–16:1x 公网入口(dev 8080/prod 18080/443/SSH)全端口无应答,内网用户不受影响;**未重启自愈**(uptime 84 天),昨日 12-02 20:38 同病且留 OOM 实锤(dnf-makecache 定时任务那次跑吃 170MB,OOM 连杀 systemd/sd-pam/dnf)。根因=512MB(可用 404MB)小机跑全量公网代理(nginx 443/18080→隧道→hh2,含 GB 级视频下载中转)踩四颗雷:①**vm.swappiness=0(阿里云镜像自带)**→2G swap 恒 0,内存压力全砸页缓存→磁盘读风暴→load 38 全网窒息;②dnf-makecache 每小时定时炸弹(元数据过期那次膨胀);③loongcollector 日志采集重启后 23 分钟狂读 16GB(15.6MB/s);④logrotate 断链(timer inactive+cron.daily 空),access.log 裸奔 1.1GB;导火索=当日 14–15 点流量尖峰 18926 req/h(平时 2 倍)。阿里云客服"磁盘IO/内存跑高卡死,快照+重启"=表象正确、根因药方皆无,未采信。
+
+- **四项 P0 根治已应用并逐条验证(16:43)**——①swappiness 0→20 持久化(/etc/sysctl.d/99-swappiness.conf,清除镜像旧配置 50-aliyun.conf/99-apsara-sysctl.conf 中的 0 值);②mask dnf-makecache.timer 移出排程;③enable logrotate.timer+强制轮转(1.1GB access.log 已切分,delaycompress 明天才压缩不加当日 IO);④loongcollector 连同看门狗(boot 期 PID,kill 后会拉活 worker,必须连根)一并拔除。终验全绿:端到端 18080/8080 均 401/12ms、磁盘读 **15.6MB/s→0.2MB/s**、**swap 首次吸入 37MB=止血生效**、负载 21→6 稳定衰减、隧道三口监听完好。判别钉子:**监听≠活着**(tunnel-alert 三口 LISTEN 全程在→零告警但全网断,盲区再现)、运维机 Clash TUN 污染一切探针(ping<1ms 即假象,须查 Clash API 确认走 DIRECT 才可信)、机器抖动期取证须打包单条 ssh+重试循环一次带全、短信 RAM AK 调 SWAS API 403 无权限。
+
+- **遗留建议**——跳板机升配 512MB→2GB(治本,现架构性偏紧)/tunnel-alert 补端到端 HTTP 探活(封 LISTEN 盲区)/nginx 大下载路径缓冲优化(proxy_buffering/tcp_wmem)/可选计划性重启(84 天未重启,非紧急)。
+
 ## 2026-12-01
 - **iOS 后台上传根治周期 prod 部署 + push fork(全周期彻底闭环)**——prod 走 SOP §0:基线对账 `b752afe`(11-30)→增量恰 5 个 api/app 文件+4 个 tests(84KB 单片 chunked-push 改 HOST 直推,md5 9d9ca91f 双侧一致),零 migration/零 .env/零依赖/零 FGA/零 web/零端点删除(纯加法向后兼容);alembic current=head(0024)restart 前对账零漂移;plain restart ms-api+ms-worker,**容器 IP 前后不变(172.20.0.12)实证免动 poc-nginx**;DEPLOYED.md=28477cc。验证全过:uvicorn startup complete/auth-me 401/两个新端点 内网:80 与 **HTTPS bucket.taoxiplan.com(App 实际入口)** 三入口均 401/容器 TTL=21600/新代码特征串命中/SPA 双入口指纹一致 index-Z3I_UJ3f(本次零 web 部署)。业务级真实账号登录抽测未做(prod evan 密码不在手,登录失败会触发限流锁,一次失败即停铁律)——留给用户首传自验。liuqi 已 push fork(Liu7i-67)。
 

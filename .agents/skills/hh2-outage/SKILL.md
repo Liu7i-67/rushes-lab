@@ -1,6 +1,6 @@
 ---
 name: hh2-outage
-description: 内网素材服务器(192.168.110.221)断电/失联/挂死/挂起事故处理手册:一分钟判别→定位决策树→处置→恢复验证,含 2026-11-17 断电事故完整档案(GNOME 空闲挂起根因)、softdog 看门狗(300s)与跳板机企微告警 cron 部署细节。凡遇服务器打不开、公网入口 502、反向隧道断、ping 不通 110.221、公司断电/来电后要确认服务器状态等场景时使用——即使用户没说"事故"这个词。
+description: 内网素材服务器(192.168.110.221)断电/失联/挂死/挂起事故处理手册:一分钟判别→定位决策树→处置→恢复验证,含 2026-11-17 断电事故完整档案(GNOME 空闲挂起根因)、softdog 看门狗(300s)与跳板机企微告警 cron 部署细节、2026-12-03 跳板机内存窒息事故档案(swappiness=0+每小时 dnf 炸弹+loongcollector 狂读+日志轮转断链,自愈无重启)。凡遇服务器打不开、公网入口 502、反向隧道断、ping 不通 110.221、公司断电/来电后要确认服务器状态、跳板机卡死等场景时使用——即使用户没说"事故"这个词。
 ---
 
 # 内网服务器断电/失联事故处理手册
@@ -20,6 +20,8 @@ description: 内网素材服务器(192.168.110.221)断电/失联/挂死/挂起�
 - SSH 别名:`file_service`(msdev 直连,**无 sudo**)/`hh2-prod`(huanhua 免密 sudo,走隧道)——见 `~/.ssh/config`。
 
 ## 1. 一分钟判别(先跑这三条,别猜)
+
+**⚠ 本机探针污染警告(2026-12-03 实证)**:运维机常驻 Clash for Windows+TUN,对一切地址(公网+内网)会 <1ms 本地代答——ping <1ms 到公网 IP、TCP 握手瞬时完成但数据永不来=假象,所有探针结论无效。先 `tasklist | grep -iE "clash|mihomo"` 确认在跑,再查 Clash API `http://127.0.0.1:61719/connections` 看目标走 **DIRECT**(GeoIP CN 直连,结果可信)还是代理节点(随节点死活不可信);外网视角替代=云端 web_reader 抓取(先抓对照站如 baidu 校准其可用,再抓目标,Network error 才有意义)。
 
 ```bash
 # ① 公网入口(本机直接跑):502 = 跳板机 nginx 活着但上游断(隧道死 **或** hh2 侧 poc-nginx 旧解析/上游容器死——先做 §2.5 分层定位再下结论);超时 = 跳板机/网络问题
@@ -184,7 +186,7 @@ done
 - **无 sudo 的 `journalctl` 只能看到用户级碎片**(本事故初期"journal 终点 01:58/01:24"全是碎片假象)——读系统日志必须 `ssh hh2-prod 'sudo journalctl …'`,且**内核消息只有 sudo 视角可见**。
 - 机器跟前处置顺序:先按键唤醒定性(§1 ③b),再决定硬重启;唤醒后先保睡眠抑制在位。
 - 本机直连 `ssh file_service` 首次报 Host key verification failed → 加 `-o StrictHostKeyChecking=accept-new`。
-- 跳板机 nginx 的 access.log 未轮转(400MB+),大范围 grep 前先按日期过滤。
+- 跳板机 nginx 的 access.log 曾裸奔到 1.1GB,**轮转链 2026-12-03 已修复**(logrotate.timer 启用,存量切为 access.log.1);大范围 grep 前仍先按日期过滤。
 - `kex_exchange_identification` 噪音 ≠ 隧道事件,判隧道只认 `Accepted publickey for tunnel` / session 行。
 - 断电后来电"看着开着"≠系统活着;判死活永远以 §1 探针为准,别被电源灯骗。
 
@@ -199,3 +201,38 @@ done
 5. **禁止 psql `-c` 多语句混排**:多条语句在单隐式事务里,**最后一句报错=整体回滚**(本次 DELETE+SELECT 报错→"删了又复活"假象,排查绕路)。清理/写入语句单独一个 `-c` 跑;确需多语句显式 `BEGIN;…COMMIT;`。
 6. **调试注入必须记收尾清单**:往共享容器文件里注入调试日志(当天 VIPDEBUG 行)、往测试库插临时数据(当天 repro 行污染出 22 failed 假象),都必须当场登记,收尾逐一剔除+md5 对账;"想着等下回滚"不算数。
 7. **修容器内 tests 必须整目录 docker cp**(先 `rm -rf` 再传完整目录)——只传改动文件会把整套测试弄残(当天 import 全炸)。
+
+## 9. 2026-12-03 事故档案:跳板机内存窒息(512MB 机跑全量代理)
+
+**定性**:15:3x–16:1x 跳板机全端口无应答 ~40 分钟(HTTP/SSH/443 皆死),内网不受影响;**未重启自愈**(uptime 84 天);12-02 20:38 同病且留 OOM 实锤。阿里云客服口径"磁盘IO/内存跑高卡死,快照+重启"=表象对、根因药方皆无,勿照单全收。
+
+**根因链(全日志实锤)**:
+
+- **架构底数**:SWAS 仅 404MB 内存/2C/20G 盘,跑全公司公网代理(nginx 443/18080→隧道→hh2,含 GB 级视频下载经 bucket.taoxiplan.com)+aegis×2+loongcollector+aliyun-service。
+- **雷① vm.swappiness=0(镜像自带 50-aliyun.conf/99-apsara-sysctl.conf)→2G swap 恒 0**:内存压力→页缓存塌方→每 IO 落盘→D 态堆积 load 38→全网窒息。当天无 OOM=颠簸不死更难缠;**指纹=load 0.2↔38 振荡+swap 恒 0+磁盘持续 ~15MB/s 读+`journalctl -k` 无记录**。
+- **雷② dnf-makecache.timer(OnUnitInactiveSec=1h)**:平时廉价快跑,元数据过期那次膨胀到 170MB(内存 42%)→OOM 连杀 sd-pam×2/systemd×2/dnf(12-02 20:38–20:40)。
+- **雷③ loongcollector 重启后狂读**:23 分钟读 16GB(4–13MB/s),拖长窒息;**有看门狗**(kill 掉 worker 会拉活,必须 `systemctl kill`+kill -9 连根,进程清零才算停)。
+- **雷④ logrotate 断链**:timer inactive+cron.daily 目录空→access.log 裸奔 1.1GB。
+- **导火索**:当日 14–15 点流量尖峰 18926 req/h(平时 2 倍)。附带:error.log 显示 12-02 09:48/15:48、12-03 15:17/15:33/16:14 隧道反复闪断——已跛脚多日。
+
+**修复(已全部落地,2026-12-03 16:43 逐条验证)**:
+
+```bash
+sysctl -w vm.swappiness=20; printf "vm.swappiness = 20\n" > /etc/sysctl.d/99-swappiness.conf  # 并清两份镜像旧配置里的 0 值
+systemctl mask dnf-makecache.timer
+systemctl enable --now logrotate.timer && logrotate -f /etc/logrotate.d/nginx                 # 1.1GB 已切分,delaycompress 明天才压缩
+systemctl disable --now loongcollectord.service; systemctl kill loongcollectord.service       # 看门狗须连根,残留 PID kill -9
+```
+
+终验:端到端 18080/8080 均 401/12ms;磁盘读 15.6→0.2MB/s;**swap 首次吸入 37MB=止血生效**;负载 21→6 稳定衰减;隧道三口完好。
+
+**判别手法沉淀**:
+
+- **监听≠活着**:tunnel-alert 三口 LISTEN 全程在→零告警,但全网断(监听只证明 sshd 绑了 socket,不证明数据通路)。**遗留=tunnel-alert 必须补端到端探活**(curl 127.0.0.1:18080 走完整代理链)。
+- **取证窗口策略**:机器抖动期每次 SSH 都可能是最后窗口(banner exchange 超时可复现),全部取证命令打包成**单条 ssh+重试循环**(间隔 15–18s)一次带全,别一条一条跑。
+- **定位 IO 元凶**:`grep read_bytes /proc/<pid>/io` 两次采样(隔 4–5s)算速率,对照 `/proc/diskstats` 第 6 字段全盘速率交叉验证。
+- **轮转链双查**:`systemctl is-active logrotate.timer`+`ls /etc/cron.daily/` 两处都要查;`systemctl cat *.timer` 看真实排程(OnUnitInactiveSec=1h 这种隐藏炸弹)。
+- 阿里云侧:SWAS API 读实例状态要控制台权限(短信 RAM AK 403 NoPermission);客服监控口径当表象参考即可。
+- netsh wlan connect 现需管理员+位置权限(错误 5)——agent 无法再自主连内网 WiFi,hh2 直连视角依赖用户在场(2026-11-20 配方已失效)。
+
+**遗留**:升配 512MB→2GB(治本)/nginx 大下载缓冲优化(proxy_buffering off 或 tcp_wmem 收口)/tunnel-alert 端到端探活/可选计划性重启。
