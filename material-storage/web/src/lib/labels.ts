@@ -6,13 +6,14 @@
  * - 缺 key 时直接返回 raw token 不报错 — 兼容后端新增 event_type 没同步加 label 的情况
  * - keep mono 字体不变(advisor 决策:跟现有视觉一致性 > 中文渲染纯净)
  *
- * 后端 event_type 写入点全集共 69 种(2026-11-20 实数;手机号绑定/短信找回密码
- * 批次 +5:phone_code_sent / sms_send_failed / phone_bound / phone_reset_denied /
- * password_reset_via_phone)。本映射表 73 键 = 69 真实 + 4 个历史死键
+ * 后端 event_type 写入点全集共 70 种(2026-12-03 实数;项目订阅批次 +1:
+ * subscription_changed;上一批 2026-11-20 手机号绑定/短信找回密码 +5:
+ * phone_code_sent / sms_send_failed / phone_bound / phone_reset_denied /
+ * password_reset_via_phone)。本映射表 74 键 = 70 真实 + 4 个历史死键
  * (approval_card_updated / approval_notified / asset_tag_updated / invite_notified
  * —— 只用于历史行展示、不在过滤下拉,勿删)。
  * 口径演变:55(2026-10-14 及之前;原算式 22+33)→ 61(2026-10-28 风控)→
- * 64(2026-10-30 MCP)→ 69 本批。全集清单见
+ * 64(2026-10-30 MCP)→ 69(2026-11-20 手机号)→ 70 本批。全集清单见
  * rushes-spec/material-storage/prod-observability-fix-plan.md 附录 A
  * (W1/W4/W5/W6、风控/MCP/手机号批次随后增补;旧口径「grep 全集 22 种
  * 2026-05-18」已过时,勿按它裁剪映射)
@@ -61,6 +62,9 @@ export const EVENT_TYPE_LABEL: Record<string, string> = {
   share_link_accessed: '分享链接访问',
   share_link_created: '分享链接创建',
   signed_url_issued: '临时链接签发',
+  // ── 项目订阅(2026-12-03):订阅增/改/删(details.action=created/updated/deleted);
+  //    AdminAuditPage EVENT_TYPES 同步 ──────────────────────────────────────────
+  subscription_changed: '订阅变更',
   upload: '上传',
   // #150 本地目录 CRUD(users/groups)
   user_created: '用户创建',
@@ -203,6 +207,8 @@ export const NOTIFICATION_KIND_LABEL: Record<string, string> = {
   approval_decided: '审批结果',
   folder_invite: '目录邀请',
   share: '资源分享',
+  // 2026-12-03 项目订阅:关注的项目有新素材上传
+  upload_alert: '上传提醒',
 };
 
 /** raw token 缺 mapping 时直接回退 token 本身,避免渲染 undefined */
