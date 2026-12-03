@@ -309,6 +309,12 @@ async def test_post_422_all_branches(client):
             webhook="https://evil.example.com/cgi-bin/webhook/send?key=abc",
         )
         assert r.status_code == 422, r.text
+        # webhook 尾部带 \n($ 允许串尾换行前匹配,须 422 拒收)
+        r = await _sub_post(
+            client, uid, [p1["id"]], ["wecom"],
+            webhook=GOOD_WEBHOOK + "\n",
+        )
+        assert r.status_code == 422, r.text
         # 有 webhook 但 channels 不含 wecom
         r = await _sub_post(
             client, uid, [p1["id"]], ["app"], webhook=GOOD_WEBHOOK,

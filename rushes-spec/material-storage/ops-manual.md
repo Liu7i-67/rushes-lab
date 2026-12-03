@@ -1393,5 +1393,7 @@ docker exec ms-api python -m scripts.bind_user_phones --apply --yes --csv /tmp/p
   同项目 60s Redis SETNX 去重(`sub:alert:{project_id}`,Redis 挂了降级放行);
   企微 webhook 锁死 `qyapi.weixin.qq.com` 官方域,推送 5s 超时 best-effort。
 - 排障:提醒没发先查 `notification_sent` 审计(收件人数 0 = 订阅者
-  can_view 复核全挂,查 OpenFGA store);企微失败看 ms-api/worker 日志
-  `wecom webhook errcode=` 行,单个 webhook 失败不影响其他订阅者。
+  can_view 复核全挂,查 OpenFGA store);审计一行都没有的三种成因:
+  ①该项目无订阅者(直接 return,不消耗去重窗口)②同项目 60s 去重窗口内被吞
+  (最高频)③asset/folder/project 缺失或已删(静默返回);企微失败看
+  ms-api/worker 日志 `wecom webhook errcode=` 行,单个 webhook 失败不影响其他订阅者。

@@ -53,9 +53,11 @@ SUBSCRIPTION_LIMIT = 100
 VALID_CHANNELS: tuple[str, ...] = ("app", "wecom")
 
 # D4:企微机器人 webhook 锁死官方域 + UUID key(用户可填任意 URL 是 SSRF 注入面)
+# 结尾用 \Z 不用 $:Python 的 $ 允许在串尾换行前匹配,带尾部 \n 的 webhook 会
+# "配置成功但永不到达"
 _WECOM_WEBHOOK_RE = re.compile(
     r"^https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?"
-    r"key=[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    r"key=[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
 
 

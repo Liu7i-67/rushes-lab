@@ -27,9 +27,9 @@ dayjs.locale('zh-cn');
 // (原注释「64 项/65 行」是 2026-10-30 MCP 素材服务时的实数;2026-11-20 手机号绑定/
 // 短信找回密码批次 +5:phone_code_sent / sms_send_failed / phone_bound /
 // phone_reset_denied / password_reset_via_phone;2026-12-03 项目订阅批次 +1:
-// subscription_changed,按本数组实数同步。
+// subscription_changed,按本数组实数同步。)
 // 更早的「61 项/62 行」是 2026-10-28 风控模块口径、「55 项/56 行」是 2026-10-14
-// 口径,均已作废;后续随包回填须同步本数。)
+// 口径,均已作废;后续随包回填须同步本数。
 // 注意:Select 未开 tags 模式,showSearch 只能在既有选项里搜,输不了自定义值 —
 // 后端新增 event_type 写入点时须回来补选项(后端对 event_type 是任意字符串精确匹配,无白名单)。
 // 全集核对依据:rushes-spec/material-storage/prod-observability-fix-plan.md 附录 A
