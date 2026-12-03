@@ -1,8 +1,8 @@
 /// NotificationsPage — 通知中心(§6 F13):PageHeader(返回 + 未读副标题 +
 /// 全部已读) + SectionCard 行卡列表;滚动到底自动加载;点击按 **kind 白名单**
-/// 跳转(approval_*→审批中心,folder_invite→对应项目文件夹;未知 kind 显通用
-/// 详情卡,不崩溃、不把任意 URL 交导航器),未读行点击即标已读并即时同步全局
-/// 红点。列表/空态/加载体拆在 notifications_body.dart。
+/// 跳转(approval_*→审批中心,folder_invite/upload_alert→对应项目文件夹;
+/// 未知 kind 显通用详情卡,不崩溃、不把任意 URL 交导航器),未读行点击即标
+/// 已读并即时同步全局红点。列表/空态/加载体拆在 notifications_body.dart。
 library;
 
 import 'package:flutter/material.dart';
@@ -147,6 +147,9 @@ class _NotificationsPageState extends State<NotificationsPage> {
       case 'approval_decided':
         await Navigator.of(context).pushNamed('/approvals');
       case 'folder_invite':
+      // project-subscription-notify F13:upload_alert(link 同为项目文件夹
+      // 页)点击跳对应文件夹;解析/反查失败落通用详情,不盲跳。
+      case 'upload_alert':
         final target = await _inviteTarget(n);
         if (target != null && mounted) {
           await Navigator.of(context).pushNamed('/folders', arguments: target);
@@ -158,10 +161,11 @@ class _NotificationsPageState extends State<NotificationsPage> {
     }
   }
 
-  /// folder_invite → FoldersPage 入参 (projectId, projectName, myRoles):
-  /// 解析通知 link 段(实码=web_url(projects/{pid}/folders/{fid});web
-  /// base 带 /ms-static/web basename,故按段扫描匹配,不固定下标),
-  /// 项目名/角色经 /projects 反查;任一环节拿不到 → null 落通用详情。
+  /// folder_invite / upload_alert → FoldersPage 入参
+  /// (projectId, projectName, myRoles):解析通知 link 段(实码=
+  /// web_url(projects/{pid}/folders/{fid});web base 带 /ms-static/web
+  /// basename,故按段扫描匹配,不固定下标),项目名/角色经 /projects 反查;
+  /// 任一环节拿不到 → null 落通用详情。
   Future<(String, String, List<String>)?> _inviteTarget(
     NotificationItem n,
   ) async {

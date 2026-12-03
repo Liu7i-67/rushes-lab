@@ -37,9 +37,11 @@ log = logging.getLogger(__name__)
 KIND_APPROVAL_PENDING = "approval_pending"
 KIND_APPROVAL_DECIDED = "approval_decided"
 KIND_FOLDER_INVITE = "folder_invite"
+# 订阅上传提醒(2026-12-03,project_subscriptions;不发邮件见 create_notification.send_email)
+KIND_UPLOAD_ALERT = "upload_alert"
 
 VALID_KINDS = frozenset({
-    KIND_APPROVAL_PENDING, KIND_APPROVAL_DECIDED, KIND_FOLDER_INVITE,
+    KIND_APPROVAL_PENDING, KIND_APPROVAL_DECIDED, KIND_FOLDER_INVITE, KIND_UPLOAD_ALERT,
 })
 
 
@@ -52,8 +54,13 @@ async def create_notification(
     title: str,
     body: str | None = None,
     link: str | None = None,
+    send_email: bool = True,
 ) -> None:
-    """写一条应用内通知;SMTP 配置后同步给该用户发一封邮件。best-effort。"""
+    """写一条应用内通知;SMTP 配置后同步给该用户发一封邮件。best-effort。
+
+    ``send_email=False`` 跳过 SMTP(2026-12-03 订阅上传提醒 D7:上传高频,
+    邮件即骚扰;默认 True 保持既有调用行为不变)。
+    """
     if kind not in VALID_KINDS:
         log.warning("create_notification: unknown kind=%s (skipped)", kind)
         return
@@ -64,6 +71,8 @@ async def create_notification(
         log.exception("create_notification commit fail user=%s kind=%s", user_id, kind)
         return
 
+    if not send_email:
+        return
     settings = get_settings()
     if not settings.smtp_enabled:
         return

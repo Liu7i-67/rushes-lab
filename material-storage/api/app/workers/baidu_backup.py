@@ -114,6 +114,7 @@ from app.services.folder_chain import (
 from app.services.org import get_default_organization
 from app.services.permissions import PermissionsService
 from app.services.presign import PresignService
+from app.services.subscription_notify import run_upload_alert_bg
 from app.services.thumb_exts import is_image_asset, is_video_asset
 from app.services.token_crypto import TokenCryptoService
 from app.settings import Settings, get_settings
@@ -1923,6 +1924,16 @@ async def _transfer_and_finalize(
         log.warning("baidu asset db insert fail task=%s file=%s err=%s(对象留清理通道)",
                     runner.task_id, row.id, e)
         return await _fail_row(db, runner, row, "asset_db_error", message=str(e)[:512])
+
+    # 订阅上传提醒(2026-12-03 F8):asset 落库 commit 后 best-effort 扇出
+    # (60s/项目去重 + can_view 复核 + 企微推送全在服务内,自身只 log 不抛;
+    # redis 用 ctx["redis"] → runner.pool,异常降级不去重)。外层再包一层
+    # try/except 兜底,提醒失败绝不影响导入主流程
+    try:
+        await run_upload_alert_bg(str(asset.id), redis_client=runner.pool)
+    except Exception as e:
+        log.warning("baidu upload alert fanout failed asset=%s: %s", asset.id, e)
+
     await runner.permissions.bootstrap_asset(
         asset_id=str(asset.id), parent_type="folder", parent_id=str(folder_id),
     )

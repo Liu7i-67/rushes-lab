@@ -1,15 +1,22 @@
 /**
  * 通知中心页(#153)— 应用内通知列表。
  * 每行:kind chip + 标题/正文 + 时间;点击跳对应资源(link)并标已读。
- * 顶部:全部已读;空态引导。
+ * 顶部:全部已读;浏览器通知开关(2026-12-03 项目订阅 F14)+ 空态引导。
+ * 桌面通知的「新通知检测+弹送」在 AppShell 全局单挂载(hooks/useUploadAlertDesktopNotify.ts,
+ * 任意页面生效);本页只管开关 UI / 权限申请 / localStorage 记忆,不挂检测(防双弹)。
  */
-import { Button, Empty, Skeleton, Tag, Typography } from 'antd';
-import { Bell, CheckCheck } from 'lucide-react';
+import { useState } from 'react';
+import { App as AntApp, Button, Empty, Skeleton, Switch, Tag, Typography } from 'antd';
+import { Bell, BellRing, CheckCheck } from 'lucide-react';
 import dayjs from 'dayjs';
 import 'dayjs/locale/zh-cn';
 import relativeTime from 'dayjs/plugin/relativeTime';
 import { useNavigate } from 'react-router-dom';
 import { useNotifications, useMarkNotificationsRead } from '../api/hooks';
+import {
+  isDesktopNotifyEnabled, isSupported, requestPermission, setDesktopNotifyEnabled,
+} from '../lib/desktopNotify';
+import { linkToRouterPath } from '../lib/linkPath';
 import { NOTIFICATION_KIND_LABEL, tlabel } from '../lib/labels';
 import type { NotificationItem } from '../api/types';
 
@@ -21,6 +28,7 @@ const KIND_COLOR: Record<string, string> = {
   approval_decided: 'green',
   folder_invite: 'blue',
   share: 'purple',
+  upload_alert: 'cyan',
 };
 
 function NotificationRow({
@@ -78,17 +86,43 @@ function NotificationRow({
 
 export default function NotificationsPage() {
   const navigate = useNavigate();
+  const { message } = AntApp.useApp();
   const { data, isLoading } = useNotifications(100, 0);
   const markRead = useMarkNotificationsRead();
+  // 浏览器通知开关(localStorage 记忆;默认关。初始值同步读,首屏即正确)
+  const [notifyOn, setNotifyOn] = useState(() => isDesktopNotifyEnabled());
 
   const items = data?.items ?? [];
   const unreadCount = data?.unread_count ?? 0;
 
+  // 开关:开启 = requestPermission()(denied → 提示去浏览器设置,不记忆开启态);
+  // 关闭 = 清 localStorage。检测 effect 读同一开关(AppShell 全局挂载),
+  // 关闭态不拉列表不弹;权限在弹送时双重校验(desktopNotify 内静默 no-op)
+  const toggleDesktopNotify = async (on: boolean) => {
+    if (!on) {
+      setDesktopNotifyEnabled(false);
+      setNotifyOn(false);
+      return;
+    }
+    if (!isSupported()) {
+      message.warning('当前浏览器不支持桌面通知');
+      return;
+    }
+    const perm = await requestPermission();
+    if (perm === 'denied') {
+      message.warning('通知权限已被浏览器拒绝,请到浏览器地址栏锁图标/站点设置中允许通知后重试');
+      return;
+    }
+    setDesktopNotifyEnabled(true);
+    setNotifyOn(true);
+    message.success(perm === 'granted' ? '桌面通知已开启' : '已记录开启,请在浏览器弹窗中选择「允许」');
+  };
+
   const open = (n: NotificationItem) => {
-    // 点击跳对应资源;link 是 web 站内路径(如 /approvals、/projects/...、/s/<token>)
+    // 点击跳对应资源;link 是完整 URL(后端 _web_url = 冻结内网 base + 路径),
+    // 统一经 linkToRouterPath 收口成站内路径(完整 URL 在公网/HTTPS 入口会跳错内网地址)
     if (n.link) {
-      const path = n.link.replace(/^\/ms-static\/web/, '') || '/';
-      navigate(path);
+      navigate(linkToRouterPath(n.link));
     }
     if (!n.read_at) markRead.mutate({ ids: [n.id] });
   };
@@ -109,6 +143,20 @@ export default function NotificationsPage() {
           {unreadCount > 0 ? `${unreadCount} 条未读` : '没有未读'}
         </span>
         <div style={{ flex: 1 }} />
+        {/* 浏览器桌面通知开关(2026-12-03 项目订阅 F14):权限申请 + localStorage 记忆;
+            权限被拒/不支持时仅站内降级,开关不置开 */}
+        <span style={{
+          display: 'inline-flex', alignItems: 'center', gap: 6,
+          fontSize: 12.5, color: 'var(--ms-ink-subtle)',
+        }}>
+          <BellRing size={13} strokeWidth={1.8} />
+          浏览器通知
+          <Switch
+            size="small"
+            checked={notifyOn}
+            onChange={on => void toggleDesktopNotify(on)}
+          />
+        </span>
         {unreadCount > 0 && (
           <Button
             size="small"

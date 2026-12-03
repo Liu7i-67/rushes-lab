@@ -795,3 +795,37 @@ class UserPref(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class ProjectSubscription(Base, TimestampMixin):
+    """项目订阅 — 上传提醒(2026-12-03,迁移 0025)。
+
+    一行 = (user, project) 的一次订阅(方案 D2:批量创建按项目拆多行),
+    user 可对自己可见(can_view)的项目订阅新素材上传提醒:
+    - channels ARRAY(String(16)) — 通知方式集合,枚举 ``app``(站内)/ ``wecom``
+      (企业微信机器人),取值由 router 层校验;含 wecom 时 wecom_webhook 必填
+      (router 层强校验官方域名 + UUID key,D4 SSRF 面);
+    - UniqueConstraint (user_id, project_id) 防重;
+    - Index (project_id) 供上传触发按 project_id 查订阅(扇出热路径);
+    - 上传触发与权限复核逻辑在 app/services/subscription_notify.py,
+      CRUD 在 app/routers/subscriptions.py。
+    user / project 物理删除由 FK CASCADE 兜底。
+    """
+    __tablename__ = "project_subscriptions"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    channels: Mapped[list[str]] = mapped_column(
+        ARRAY(String(16)), default=list, server_default="{}", nullable=False
+    )
+    wecom_webhook: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "project_id", name="uq_project_subscriptions_user_project"),
+        Index("ix_project_subscriptions_project_id", "project_id"),
+    )

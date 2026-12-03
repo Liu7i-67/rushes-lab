@@ -1017,3 +1017,50 @@ class PreferencesOut(BaseModel):
     """
 
     folder_tree_default_collapsed: bool = False
+
+
+# ─── 项目订阅(/api/v1/subscriptions;2026-12-03 订阅上传提醒)─────────────────
+# 通知方式全集(channels;进一步联动校验在 router 层:wecom ⇄ wecom_webhook)
+SubscriptionChannel = Literal["app", "wecom"]
+
+
+class SubscriptionOut(ORMModel):
+    """GET / POST / PATCH /api/v1/subscriptions 响应(§5 契约)。
+
+    project_name / project_code 由 router JOIN projects 回填(订阅行本身
+    不冗余项目元数据);channels 恒非空(建/改侧已校验)。
+    """
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    project_name: str
+    project_code: str
+    channels: list[str]
+    wecom_webhook: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SubscriptionCreateIn(BaseModel):
+    """POST /api/v1/subscriptions 入参 —— 批量订阅 1..50 个项目(F2/D8)。
+
+    channels 非空、⊆ {app, wecom} 且与 wecom_webhook 的联动校验在 router 层
+    (422 裸 HTTPException 文案,§5;Literal 层不拦是给 PATCH 合并语义留路)。
+    """
+
+    project_ids: list[uuid.UUID] = Field(min_length=1, max_length=50)
+    channels: list[str] = Field(min_length=1, max_length=2)
+    wecom_webhook: str | None = None
+
+
+class SubscriptionUpdateIn(BaseModel):
+    """PATCH /api/v1/subscriptions/{id} 入参 —— **部分更新语义**(F4)。
+
+    不可改项目(改项目=删了重订,方案 §5);channels 与 wecom_webhook
+    至少一项(fields_set 判定,None 是可表达的显式清空值);联动校验在
+    router 层按「实际提供的字段」合并库内值后做(§8 测试 4:去掉 wecom
+    后库内 webhook 保留,不按 POST 全量口径误拦)。
+    """
+
+    channels: list[str] | None = None
+    wecom_webhook: str | None = None

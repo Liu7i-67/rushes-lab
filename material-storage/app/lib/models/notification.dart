@@ -82,4 +82,7 @@ const kNotificationKindLabel = <String, String>{
   'approval_decided': '审批结果',
   'folder_invite': '目录邀请',
   'share': '资源分享',
+  // project-subscription-notify F10:订阅项目的素材上传提醒(link=
+  // 项目文件夹页,点击跳对应文件夹,白名单分支见 notifications_page)
+  'upload_alert': '上传提醒',
 };

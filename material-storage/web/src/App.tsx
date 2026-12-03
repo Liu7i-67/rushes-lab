@@ -16,6 +16,7 @@ import { UploadProvider } from './lib/upload-store';
 import { DownloadProvider } from './lib/download-store';
 import { useCompactViewport } from './lib/use-viewports';
 import { MobileTabBar } from './components/MobileTabBar';
+import { useUploadAlertDesktopNotify } from './hooks/useUploadAlertDesktopNotify';
 
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
 const ProjectDetailPage = lazy(() => import('./pages/ProjectDetailPage'));
@@ -49,6 +50,8 @@ const AdminMcpSettingsPage = lazy(() => import('./pages/AdminMcpSettingsPage'));
 const MyPermissionsPage = lazy(() => import('./pages/MyPermissionsPage'));
 const SearchPage = lazy(() => import('./pages/SearchPage'));
 const NotificationsPage = lazy(() => import('./pages/NotificationsPage'));
+// 项目订阅(2026-12-03 方案 F17):所有登录用户,UserMenu / 移动端更多抽屉入口
+const SubscriptionsPage = lazy(() => import('./pages/SubscriptionsPage'));
 
 const qc = new QueryClient({
   defaultOptions: { queries: { staleTime: 30_000, refetchOnWindowFocus: false, retry: false } },
@@ -81,6 +84,8 @@ const RouterRoutes = () => (
       <Route path="/folders/:folderId" element={<FolderDetailPage />} />
       <Route path="/approvals" element={<ApprovalsPage />} />
       <Route path="/notifications" element={<NotificationsPage />} />
+      {/* 项目订阅(2026-12-03):列表 + 新建/编辑/删除,登录即可 */}
+      <Route path="/subscriptions" element={<SubscriptionsPage />} />
       <Route path="/my-permissions" element={<MyPermissionsPage />} />
       <Route path="/admin/audit" element={<AdminAuditPage />} />
       <Route path="/admin/users" element={<AdminUsersPage />} />
@@ -124,6 +129,10 @@ function AppShell() {
   const location = useLocation();
   // hooks 置顶(compact 判定唯一源,见 use-viewports 模块注释)
   const compact = useCompactViewport();
+  // 项目订阅桌面通知(2026-12-03 F14):全局唯一检测挂载点 —— 用户停在任意页面,
+  // 30s 未读轮询上涨即弹系统通知;enabled=登录态才启用(未登录连未读轮询都不发,
+  // 防登录页 401 空转)。开关 UI/权限申请在通知页;此处仅检测,无 UI
+  useUploadAlertDesktopNotify(!!me);
 
   // compact 态挂 body class:tokens.css 的 body.ms-compact 选择器(box-sizing
   // border-box 等)借此覆盖 portal 到 body 的 Drawer/Modal/message。

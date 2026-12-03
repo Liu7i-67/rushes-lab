@@ -23,12 +23,13 @@ import type { AuditEvent } from '../api/types';
 dayjs.extend(relativeTime);
 dayjs.locale('zh-cn');
 
-// event_type 过滤下拉 = 后端写入全集 69 项 + 「全部」,共 70 行。
+// event_type 过滤下拉 = 后端写入全集 70 项 + 「全部」,共 71 行。
 // (原注释「64 项/65 行」是 2026-10-30 MCP 素材服务时的实数;2026-11-20 手机号绑定/
 // 短信找回密码批次 +5:phone_code_sent / sms_send_failed / phone_bound /
-// phone_reset_denied / password_reset_via_phone,按本数组实数同步。
+// phone_reset_denied / password_reset_via_phone;2026-12-03 项目订阅批次 +1:
+// subscription_changed,按本数组实数同步。)
 // 更早的「61 项/62 行」是 2026-10-28 风控模块口径、「55 项/56 行」是 2026-10-14
-// 口径,均已作废;后续随包回填须同步本数。)
+// 口径,均已作废;后续随包回填须同步本数。
 // 注意:Select 未开 tags 模式,showSearch 只能在既有选项里搜,输不了自定义值 —
 // 后端新增 event_type 写入点时须回来补选项(后端对 event_type 是任意字符串精确匹配,无白名单)。
 // 全集核对依据:rushes-spec/material-storage/prod-observability-fix-plan.md 附录 A
@@ -76,6 +77,9 @@ const EVENT_TYPES = [
   // MCP 素材服务(2026-10-30):令牌签发/吊销(自助三端点恒 session)+ 通道设置变更
   // (details 用既有 changes 结构;labels.ts EVENT_TYPE_LABEL 两处同步)
   'token_created', 'token_revoked', 'mcp_settings_changed',
+  // 项目订阅(2026-12-03 方案 F16):订阅增/改/删(details.action=created/updated/deleted;
+  // labels.ts EVENT_TYPE_LABEL 两处同步)
+  'subscription_changed',
 ];
 
 // MCP 渠道(2026-10-30):认证方式筛选。后端参数类型是 Literal["all","session","pat"],

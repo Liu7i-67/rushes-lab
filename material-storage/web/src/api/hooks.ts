@@ -54,6 +54,8 @@ import type {
   SearchResult,
   ShareCreateOut,
   ShareResolve,
+  Subscription,
+  SubscriptionChannel,
   TrashAssets,
   UserBrief,
 } from './types';
@@ -1112,8 +1114,10 @@ export const useDeleteFolderTemplate = () => {
 };
 
 // ─── notifications(#153)— 轮询即可,不做 WebSocket ─────────────────────────
-/** 未读计数 — Bell badge 轮询用(30s;页面聚焦时由 refetchOnWindowFocus 兜底)。 */
-export const useNotificationsUnread = () =>
+/** 未读计数 — Bell badge 轮询用(30s;页面聚焦时由 refetchOnWindowFocus 兜底)。
+ *  enabled:桌面通知全局检测(AppShell)在未登录态整体不启用,避免登录页 401 轮询;
+ *  既有调用方(AppHeader/MobileTabBar/通知页)不传参,行为不变。 */
+export const useNotificationsUnread = (enabled = true) =>
   useQuery({
     queryKey: ['notifications', 'unread'],
     queryFn: async () =>
@@ -1121,6 +1125,7 @@ export const useNotificationsUnread = () =>
         .unread_count,
     refetchInterval: 30_000,
     retry: false,
+    enabled,
   });
 
 /** 通知列表页(分页)。 */
@@ -1663,5 +1668,58 @@ export const useUpdateMcpSettings = () => {
     mutationFn: async (body: McpChannelConfig) =>
       (await http.put<McpSettingsOut>('/api/v1/admin/mcp-settings', body)).data,
     onSuccess: () => qc.invalidateQueries({ queryKey: ['mcp-settings'] }),
+  });
+};
+
+// ─── subscriptions(2026-12-03 项目订阅;/api/v1/subscriptions)───────────────
+// 所有登录用户可对自己可见(can_view)的项目增删改订阅(F1-F7);权限不足/不存在
+// 的项目后端 404 反探测、重复订阅 409、第 101 条 409 —— 全部走全局 mutationCache
+// toast,页面内不特判。webhook 格式(qyapi 官方域 + UUID key)前端先行校验,后端复检。
+/** GET /api/v1/subscriptions — 本人全部订阅(含项目名/code,创建时间倒序)。 */
+export const useSubscriptions = () =>
+  useQuery({
+    queryKey: ['subscriptions'],
+    queryFn: async () => (await http.get<Subscription[]>('/api/v1/subscriptions')).data,
+  });
+
+/** POST /api/v1/subscriptions — 批量新建(1..50 个项目拆行落库)→ Subscription[]。 */
+export const useCreateSubscriptions = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (body: {
+      project_ids: string[];              // 1..50;重复/越权由后端 409/404
+      channels: SubscriptionChannel[];    // 1..2 个,⊆ {app, wecom}
+      wecom_webhook?: string;             // 仅 channels 含 wecom 时携带
+    }) => (await http.post<Subscription[]>('/api/v1/subscriptions', body)).data,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['subscriptions'] }),
+  });
+};
+
+/** PATCH /api/v1/subscriptions/{id} — 仅本人;可改 channels 与 webhook,不可改项目(F4)。 */
+export const useUpdateSubscription = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (args: {
+      subscriptionId: string;
+      channels?: SubscriptionChannel[];
+      wecom_webhook?: string;
+    }) => {
+      const { subscriptionId, ...body } = args;
+      return (await http.patch<Subscription>(
+        `/api/v1/subscriptions/${subscriptionId}`, body,
+      )).data;
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['subscriptions'] }),
+  });
+};
+
+/** DELETE /api/v1/subscriptions/{id} — 仅本人,204(F5)。 */
+export const useDeleteSubscription = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (subscriptionId: string) => {
+      await http.delete(`/api/v1/subscriptions/${subscriptionId}`);
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['subscriptions'] }),
   });
 };

@@ -465,11 +465,14 @@ export interface ShareResolve {
 }
 
 // ─── notifications(#153)─────────────────────────────────────────────────────
+// upload_alert(2026-12-03 项目订阅):关注的『项目』有新素材上传时的站内提醒,
+// link=项目文件夹页;桌面通知/横幅只对该 kind 弹(D11,不劫持其他类型)。
 export type NotificationKind =
   | 'approval_pending'
   | 'approval_decided'
   | 'folder_invite'
-  | 'share';
+  | 'share'
+  | 'upload_alert';
 
 export interface NotificationItem {
   id: string;
@@ -485,6 +488,23 @@ export interface NotificationsList {
   items: NotificationItem[];
   total: number;
   unread_count: number;
+}
+
+// ─── subscriptions(2026-12-03 项目订阅;/api/v1/subscriptions)───────────────
+/** 通知方式(§5):channels ⊆ {app, wecom} 非空;含 wecom 时 wecom_webhook 必填。 */
+export type SubscriptionChannel = 'app' | 'wecom';
+
+/** GET/POST/PATCH /api/v1/subscriptions 行(镜像后端 SubscriptionOut;
+ *  POST 按项目拆行逐条返回,故响应为 Subscription[])。 */
+export interface Subscription {
+  id: string;
+  project_id: string;
+  project_name: string;
+  project_code: string;
+  channels: SubscriptionChannel[];
+  wecom_webhook: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 // ─── 百度网盘备份(方案 §5.2;/api/v1/baidu/backup/*)─────────────────────────

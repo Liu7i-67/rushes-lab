@@ -32,6 +32,7 @@ import 'projects_ops_api.dart';
 import 'request_links_api.dart';
 import 'risk_api.dart';
 import 'share_api.dart';
+import 'subscriptions_api.dart';
 import 'tokens_api.dart';
 import 'usage_api.dart';
 import 'user_agent.dart';
@@ -229,6 +230,7 @@ class MsApi {
   late final usage = UsageApi(this); // 使用统计(消费既有 usage/stats 端点)
   late final tokens = TokensApi(this); // MCP PAT 自助三端点(2026-11-19)
   late final prefs = PrefsApi(this); // 用户偏好读写(2026-11-19)
+  late final subscriptions = SubscriptionsApi(this); // 项目订阅 CRUD(2026-12-03)
 
   InterceptorsWrapper _logInterceptor({
     bool withQuery = true,

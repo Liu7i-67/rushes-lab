@@ -8,8 +8,8 @@ import { useState } from 'react';
 import { Badge, Drawer } from 'antd';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
-  BarChart3, Bell, ClipboardCheck, CloudDownload, Folder, FolderTree, LayoutTemplate, Menu, Search,
-  ScrollText, ServerCog, Settings, ShieldCheck, Users as UsersIcon, UsersRound,
+  BarChart3, Bell, BellRing, ClipboardCheck, CloudDownload, Folder, FolderTree, LayoutTemplate,
+  Menu, Search, ScrollText, ServerCog, Settings, ShieldCheck, Users as UsersIcon, UsersRound,
 } from 'lucide-react';
 import { useMe, useNotificationsUnread } from '../api/hooks';
 import { useKeyboardVisible } from '../lib/use-keyboard-visible';
@@ -49,6 +49,8 @@ export function MobileTabBar() {
     // 账号设置 / 访问令牌(MCP 素材服务 D15;所有登录用户可见)
     { to: '/settings', label: '设置', icon: <Settings size={16} strokeWidth={1.8} /> },
     { to: '/my-permissions', label: '我的权限', icon: <ShieldCheck size={16} strokeWidth={1.8} /> },
+    // 项目订阅(2026-12-03 方案 F17):所有登录用户,关注项目的新素材上传提醒
+    { to: '/subscriptions', label: '我的订阅', icon: <BellRing size={16} strokeWidth={1.8} /> },
     ...(me?.is_system_admin ? [
       { to: '/admin/audit', label: '审计', icon: <ScrollText size={16} strokeWidth={1.8} /> },
     ] : []),

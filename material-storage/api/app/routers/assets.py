@@ -19,7 +19,7 @@ from typing import Any, Literal, cast
 from urllib.parse import quote
 
 from botocore.exceptions import ClientError  # type: ignore[import-untyped]
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import ColumnElement, and_, func, literal_column, or_, select, true, update
 from sqlalchemy.engine import CursorResult
@@ -64,6 +64,7 @@ from app.services.mcp_gate import UPLOAD_OWNER_TTL_SECONDS, upload_owner_key
 from app.services.org import user_is_org_file_deleter
 from app.services.permissions import PermissionsService, is_already_exists_error
 from app.services.presign import PresignService, request_base_from
+from app.services.subscription_notify import run_upload_alert_bg
 from app.services.thumb_exts import is_image_asset, is_video_asset
 from app.services.upload_meta import delete_upload_meta, get_upload_meta, save_upload_meta
 from app.settings import get_settings
@@ -364,6 +365,7 @@ async def complete_upload(
     upload_id: str,
     payload: UploadCompleteIn,
     request: Request,
+    background: BackgroundTasks,  # 订阅上传提醒(2026-12-03 F8)
     db: AsyncSession = Depends(get_db),
     permissions: PermissionsService = Depends(get_permissions),
     presign: PresignService = Depends(get_presign),
@@ -524,6 +526,11 @@ async def complete_upload(
         },
         **ctx,
     )
+
+    # 订阅上传提醒(2026-12-03 F8):asset 落库 commit 后触发;60s/项目去重 +
+    # 逐订阅者 can_view 复核 + 企微推送全部在服务内 best-effort,响应先行返回。
+    # 幂等命中分支(重复 complete)不触发:首路径已提醒过
+    background.add_task(run_upload_alert_bg, str(asset.id), _upload_redis(request))
 
     # B-4:enqueue thumbnail 生成 — image 走 Pillow worker;video 走 ffmpeg worker (B-4 iter2 #101)
     # .livp(iOS Live Photo,实为 zip)浏览器不识别 content-type,按扩展名分派专属 worker;
