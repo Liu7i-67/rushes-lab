@@ -1377,3 +1377,21 @@ docker exec ms-api python -m scripts.bind_user_phones --apply --yes --csv /tmp/p
   (details:actor=cli / source=backfill / old_masked / new_masked 脱敏)。
 - **执行序**:dev dry-run 核对 → dev apply → prod dry-run 核对 → prod apply;
   冲突名单人工裁决归属后 `--csv` 二跑。
+
+## 14. 项目订阅与上传提醒(2026-12-03)
+
+> 需求正本:`docs/qdev/2026-12-03-project-subscription-notify.md`(§5 接口 /
+> §7 后端 / D1-D14 决策)。新表 `project_subscriptions`(迁移 **0025**,纯增量,
+> 上线前必跑 `alembic upgrade head`,顺序照 §13.3);端点
+> `GET/POST/PATCH/DELETE /api/v1/subscriptions`。
+
+- 审计**全局新增 1 个 event_type**:`subscription_changed`
+  (details.action=created/updated/deleted,actor=当前用户);提醒扇出复用既有
+  `notification_sent`(details 记 kind/收件人数/企微成败数)—— 审计页/labels/
+  App 的过滤清单与计数基线各 +1(前端侧另行同步)。
+- 上传触发仅两处 asset 落库 commit 后(web complete + 百度网盘导入 worker);
+  同项目 60s Redis SETNX 去重(`sub:alert:{project_id}`,Redis 挂了降级放行);
+  企微 webhook 锁死 `qyapi.weixin.qq.com` 官方域,推送 5s 超时 best-effort。
+- 排障:提醒没发先查 `notification_sent` 审计(收件人数 0 = 订阅者
+  can_view 复核全挂,查 OpenFGA store);企微失败看 ms-api/worker 日志
+  `wecom webhook errcode=` 行,单个 webhook 失败不影响其他订阅者。

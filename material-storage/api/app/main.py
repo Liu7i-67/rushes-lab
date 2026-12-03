@@ -33,6 +33,7 @@ from app.routers import (
     request_links,
     risk,
     share,
+    subscriptions,
     upload_stats,
     usage_stats,
     user_preferences,
@@ -198,6 +199,12 @@ def create_app() -> FastAPI:
     )
     app.include_router(
         notifications.router, prefix="/api/v1/notifications", tags=["notifications"],
+        dependencies=gate,
+    )
+    # 项目订阅(2026-12-03 订阅上传提醒;鉴权 get_current_user,PAT 可直调 →
+    # 照惯例挂并发闸,避免出现「不过并发闸的 PAT 通道」)
+    app.include_router(
+        subscriptions.router, prefix="/api/v1/subscriptions", tags=["subscriptions"],
         dependencies=gate,
     )
     # 客户端使用统计(2026-10-27 usage-analytics;只读聚合,守门已放宽为
