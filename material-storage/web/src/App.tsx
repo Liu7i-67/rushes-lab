@@ -40,6 +40,8 @@ const AdminUsageStatsPage = lazy(() => import('./pages/AdminUsageStatsPage'));
 // (入口三态门 is_stats_viewer ?? is_system_admin;子模块各自独立控权)
 const AdminStatsPanelPage = lazy(() => import('./pages/AdminStatsPanelPage'));
 const AdminUploadStatsPage = lazy(() => import('./pages/AdminUploadStatsPage'));
+// 文件数量统计(2026-12-03):当前库存按项目分类计数,无时间条件(时间维度 = 全部历史)
+const AdminAssetStatsPage = lazy(() => import('./pages/AdminAssetStatsPage'));
 // 风控模块(2026-10-28):登录风控(被锁账号/被锁 IP + 解锁处置;仅系统管理员,后端 require_system_admin)
 const AdminRiskPage = lazy(() => import('./pages/AdminRiskPage'));
 // MCP 素材服务(2026-10-30):/settings 自助访问令牌 + /admin/mcp-settings 管理后台
@@ -103,6 +105,10 @@ const RouterRoutes = () => (
       {/* 文件上传数量统计(2026-11-06 方案 §5.2;按项目分类计数,后端
           require_upload_stats_viewer,同上合取口径) */}
       <Route path="/admin/upload-stats" element={<AdminUploadStatsPage />} />
+      {/* 文件数量统计(2026-12-03):当前库存按项目分类计数,守门 require_upload_stats_viewer
+          同款合取口径(org admin ∨ stats_viewer ∧ upload_stats_viewer,系统 admin 直通;
+          D1 与上传统计同 flag,页面另有 me 层 Alert 守卫 + 后端 403 兜底双层) */}
+      <Route path="/admin/asset-stats" element={<AdminAssetStatsPage />} />
       {/* 风控模块: 登录风控(被锁账号/被锁 IP 视图 + 解锁处置;仅系统管理员,后端 require_system_admin) */}
       <Route path="/admin/risk" element={<AdminRiskPage />} />
       {/* MCP 素材服务(2026-10-30):管理后台 MCP 通道设置 + 全部用户令牌(仅系统管理员) */}

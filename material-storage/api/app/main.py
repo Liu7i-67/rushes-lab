@@ -20,6 +20,7 @@ from app.routers import (
     account_security,
     admin,
     approvals,
+    asset_stats,
     assets,
     auth,
     baidu_backup,
@@ -218,6 +219,14 @@ def create_app() -> FastAPI:
     # upload_stats_viewer),系统 admin 恒直通)
     app.include_router(
         upload_stats.router, prefix="/api/v1/admin/stats", tags=["upload-stats"],
+        dependencies=gate,
+    )
+    # 文件数量统计(2026-12-03 asset-count-stats §5;同一 service 双职责的无窗
+    # 变体:无 date_from/date_to = 当前库存,不按 created_at 过滤、含全部历史;
+    # 守门 require_upload_stats_viewer 合取口径完全沿用 uploads(系统 admin 恒
+    # 直通,D1),分类 livp>口播>生活视频>图片 同口径(D3))
+    app.include_router(
+        asset_stats.router, prefix="/api/v1/admin/stats", tags=["asset-stats"],
         dependencies=gate,
     )
     # 登录风控(2026-10-28 risk-control-module-plan;锁列表 + 解 IP 锁,仅 system admin)
