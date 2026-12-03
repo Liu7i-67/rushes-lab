@@ -249,6 +249,12 @@ async def update_subscription(
     sub.channels = new_channels
     sub.wecom_webhook = new_webhook or None  # 显式清空 / 空串归一 NULL
     await db.commit()
+    # updated_at 是 server onupdate(func.now()):UPDATE flush 后该列被标记
+    # server-generated 过期,expire_on_commit=False 救不了它 —— 直接同步读
+    # 会触发隐式 refresh → async 上下文 MissingGreenlet(P1 实测)。
+    # INSERT 的 server_default 走 RETURNING 急加载(POST 不炸),UPDATE 必须
+    # 显式 refresh 回读后再序列化。
+    await db.refresh(sub)
 
     project = await db.get(Project, sub.project_id)
     await audit.write(

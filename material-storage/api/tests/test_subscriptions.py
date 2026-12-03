@@ -5,9 +5,8 @@
 409、422 全分支(F2/F3/F6);PATCH 仅本人 + webhook 保留(F4);DELETE
 仅本人 204(F5);404 反探测 + 系统 admin 直通(F7);迁移冒烟(10)。
 
-前置(同 test_project_pins.py):seed_demo_data 已跑(Evan=系统 admin)、
-OpenFGA store/model 已 push、env=dev(X-User-Id)。清理:订阅 API 退订、
-项目 API 逻辑删(404 视为成功);上限测试批量行 DB 直删。
+前置(同 test_project_pins.py):seed_demo_data 已跑、OpenFGA 已 push、env=dev。
+清理:按本用例项目 id 精确退订(绝不按用户全量退订,P1)+ 项目 API 逻辑删。
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ import warnings
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 
 from app.db.session import get_sessionmaker
 from app.db.tables import Organization, Project, ProjectSubscription
@@ -121,10 +120,18 @@ async def _sub_delete(client: AsyncClient, uid: str, sub_id: str):
     return await client.delete(f"/api/v1/subscriptions/{sub_id}", headers=_h(uid))
 
 
-async def _cleanup_subscriptions(client: AsyncClient, uid: str) -> None:
-    """收尾:退订该用户全部订阅(失败吞掉,项目删行 CASCADE 兜底)。"""
+async def _cleanup_subscriptions(
+    client: AsyncClient, uid: str, project_ids: list[str] | tuple[str, ...],
+) -> None:
+    """收尾:退订 uid 在本用例自建项目上的订阅(按 project_id 精确过滤)。
+    **绝不按用户全量退订**(EVAN 是真实账号,全量退订会连坐删冒烟真数据,
+    P1 实测);失败吞掉,项目删行 CASCADE 兜底。
+    """
     try:
+        want = set(project_ids)
         for sub in await _sub_list(client, uid):
+            if sub["project_id"] not in want:
+                continue
             r = await _sub_delete(client, uid, sub["id"])
             assert r.status_code in (204, 404), r.text
     except Exception as e:
@@ -193,7 +200,7 @@ async def test_post_batch_creates_two_rows(client):
         rows = await _sub_list(client, uid)
         assert {row["project_id"] for row in rows} == {p1["id"], p2["id"]}
     finally:
-        await _cleanup_subscriptions(client, uid)
+        await _cleanup_subscriptions(client, uid, (p1["id"], p2["id"]))
         await _soft_delete_project(client, p1["id"])
         await _soft_delete_project(client, p2["id"])
 
@@ -214,7 +221,7 @@ async def test_post_duplicate_409(client):
         assert r.status_code == 409, r.text
         assert p1["name"] in r.json()["detail"]
     finally:
-        await _cleanup_subscriptions(client, uid)
+        await _cleanup_subscriptions(client, uid, (p1["id"],))
         await _soft_delete_project(client, p1["id"])
 
 
@@ -227,7 +234,8 @@ async def test_post_limit_409(client):
         assert r.status_code == 409, r.text
         assert r.json()["detail"] == "subscription limit exceeded"  # F6/D8
     finally:
-        await _cleanup_subscriptions(client, uid)
+        # filler 订阅行随 _delete_projects_hard 的 CASCADE 消失,不逐条 API 退订
+        await _cleanup_subscriptions(client, uid, (p1["id"],))
         await _soft_delete_project(client, p1["id"])
         await _delete_projects_hard(pids)
 
@@ -236,6 +244,7 @@ async def test_post_limit_409(client):
 async def test_post_404_anti_probe(client):
     uid = await _create_user(client)
     p1 = await _create_project(client)  # private,EVAN 的项目,uid 无授权
+    p2 = await _create_project(client, grants=_grant_viewer(uid))  # uid 可见
     try:
         # 不可见项目 → 404 反探测(不区分不存在)
         r = await _sub_post(client, uid, [p1["id"]], ["app"])
@@ -244,23 +253,24 @@ async def test_post_404_anti_probe(client):
         # 不存在 UUID → 404
         r = await _sub_post(client, uid, [str(uuid.uuid4())], ["app"])
         assert r.status_code == 404, r.text
-        # 已软删项目 404(先订阅成功 → 删项目 → 重订)
-        r = await _sub_post(client, uid, [p1["id"]], ["app"])
+        # 已软删项目 404(用 uid 可见的 p2:订阅成功 → 删项目 → 重订 404)
+        r = await _sub_post(client, uid, [p2["id"]], ["app"])
         assert r.status_code == 201, r.text
-        await _cleanup_subscriptions(client, uid)
-        await _soft_delete_project(client, p1["id"])
-        r = await _sub_post(client, uid, [p1["id"]], ["app"])
+        await _cleanup_subscriptions(client, uid, (p2["id"],))
+        await _soft_delete_project(client, p2["id"])
+        r = await _sub_post(client, uid, [p2["id"]], ["app"])
         assert r.status_code == 404, r.text
     finally:
-        await _cleanup_subscriptions(client, uid)
+        await _cleanup_subscriptions(client, uid, (p2["id"],))
         await _soft_delete_project(client, p1["id"])
+        await _soft_delete_project(client, p2["id"])
 
 
 async def test_post_admin_bypass_and_public_visible(client):
     uid = await _create_user(client)
-    # uid 的 private 项目(admin_user_id=uid,EVAN 无 FGA tuple 但系统 admin 直通)
+    # p1:uid 的 private 项目(admin_user_id=uid,EVAN 无 FGA tuple 但系统 admin 直通);
+    # p2:EVAN 的 private 项目改 public → uid 零授权也可订阅
     p1 = await _create_project(client, admin_uid=uid, grants=_grant_viewer(uid))
-    # EVAN 的 private 项目改 public → uid 零授权也可订阅
     p2 = await _create_project(client)
     try:
         r = await _sub_post(client, EVAN_ID, [p1["id"]], ["app"])
@@ -272,8 +282,9 @@ async def test_post_admin_bypass_and_public_visible(client):
         r = await _sub_post(client, uid, [p2["id"]], ["app"])
         assert r.status_code == 201, r.text
     finally:
-        await _cleanup_subscriptions(client, EVAN_ID)
-        await _cleanup_subscriptions(client, uid)
+        # 只清本用例自建项目的订阅;EVAN 是真实账号,绝不按用户全量退订(P1)
+        await _cleanup_subscriptions(client, EVAN_ID, (p1["id"],))
+        await _cleanup_subscriptions(client, uid, (p2["id"],))
         await _soft_delete_project(client, p1["id"])
         await _soft_delete_project(client, p2["id"])
 
@@ -284,11 +295,7 @@ async def test_post_422_all_branches(client):
     p1 = await _create_project(client, grants=_grant_viewer(uid))
     try:
         # channels 空(空数组)
-        r = await client.post(
-            "/api/v1/subscriptions",
-            json={"project_ids": [p1["id"]], "channels": []},
-            headers=_h(uid),
-        )
+        r = await _sub_post(client, uid, [p1["id"]], [])
         assert r.status_code == 422, r.text
         # channels 非法值
         r = await _sub_post(client, uid, [p1["id"]], ["sms"])
@@ -325,8 +332,7 @@ async def test_patch_own_and_webhook_retention(client):
         # 他人 PATCH → 404(反探测)
         r = await client.patch(
             f"/api/v1/subscriptions/{sub_id}",
-            json={"channels": ["wecom"]},
-            headers=_h(other),
+            json={"channels": ["wecom"]}, headers=_h(other),
         )
         assert r.status_code == 404, r.text
 
@@ -334,8 +340,7 @@ async def test_patch_own_and_webhook_retention(client):
         r = await client.patch(
             f"/api/v1/subscriptions/{sub_id}",
             json={"channels": ["wecom"], "wecom_webhook": GOOD_WEBHOOK},
-            headers=_h(uid),
-        )
+            headers=_h(uid))
         assert r.status_code == 200, r.text
         assert r.json()["channels"] == ["wecom"]
         assert r.json()["wecom_webhook"] == GOOD_WEBHOOK
@@ -357,13 +362,10 @@ async def test_patch_own_and_webhook_retention(client):
             headers=_h(uid),
         )
         assert r.status_code == 200, r.text
+        alt_hook = ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send"
+                    "?key=abcdefab-1234-1234-1234-abcdefabcdef")
         r = await client.patch(
-            f"/api/v1/subscriptions/{sub_id}",
-            json={
-                "wecom_webhook":
-                    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send"
-                    "?key=abcdefab-1234-1234-1234-abcdefabcdef",
-            },
+            f"/api/v1/subscriptions/{sub_id}", json={"wecom_webhook": alt_hook},
             headers=_h(uid),
         )
         assert r.status_code == 200, r.text
@@ -375,11 +377,9 @@ async def test_patch_own_and_webhook_retention(client):
         assert r.status_code == 422, r.text
 
         # wecom 缺 webhook(全链路都无 webhook)→ 422
-        from sqlalchemy import update as sa_update
-
         async with get_sessionmaker()() as db:
             await db.execute(
-                sa_update(ProjectSubscription)
+                update(ProjectSubscription)
                 .where(ProjectSubscription.id == uuid.UUID(sub_id))
                 .values(wecom_webhook=None),
             )
@@ -398,7 +398,7 @@ async def test_patch_own_and_webhook_retention(client):
         )
         assert r.status_code == 404, r.text
     finally:
-        await _cleanup_subscriptions(client, uid)
+        await _cleanup_subscriptions(client, uid, (p1["id"],))
         await _soft_delete_project(client, p1["id"])
 
 
@@ -422,7 +422,7 @@ async def test_delete_own_204_and_other_404(client):
         r = await _sub_delete(client, uid, sub_id)
         assert r.status_code == 404, r.text
     finally:
-        await _cleanup_subscriptions(client, uid)
+        await _cleanup_subscriptions(client, uid, (p1["id"],))
         await _soft_delete_project(client, p1["id"])
 
 
@@ -449,7 +449,7 @@ async def test_get_only_own_and_desc_order(client):
         # other 只看到自己的(空)
         assert await _sub_list(client, other) == []
     finally:
-        await _cleanup_subscriptions(client, uid)
+        await _cleanup_subscriptions(client, uid, (p1["id"], p2["id"], p3["id"]))
         for pid in (p1["id"], p2["id"], p3["id"]):
             await _soft_delete_project(client, pid)
 
