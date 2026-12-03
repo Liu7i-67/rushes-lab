@@ -392,6 +392,41 @@ class Notifier {
     );
   }
 
+  /// 上传提醒横幅独立入口(project-subscription-notify F15):**前台也发**
+  /// ——不受 [isBackground] 口径限制(既有传输通知「后台才发」行为零变化;
+  /// 上传提醒由前台 UnreadPoller 轮询发现新未读驱动,弹横幅本身即目标)。
+  /// Android 复用 ms_transfers 渠道、iOS 复用 kTransferDarwinDetails 同款
+  /// present 标志(与传输通知同视觉,不新增渠道)。
+  /// 权限:**未授予静默跳过**——不请求、不弹引导(权限申请仍归传输链路
+  /// 首建任务时的 [ensurePermission],轮询路径绝不弹窗;已请求且被拒按
+  /// [permissionGranted] 判跳,未请求过则查一次授权态,查不出按可用降级)。
+  /// 未 init/初始化失败静默 no-op;发送失败只记日志。
+  /// [uploadAlertSink] 注入点非空时直通(测试收集断言,零平台通道)。
+  @visibleForTesting
+  Future<void> Function(String title, String body)? uploadAlertSink;
+
+  Future<void> sendUploadAlert(String title, String body) async {
+    final sink = uploadAlertSink;
+    if (sink != null) {
+      await sink(title, body);
+      return;
+    }
+    if (_batcher == null) return; // 未 init/初始化失败:无系统通知能力
+    var granted = _permissionGranted ?? true; // null=未给结论按可用降级
+    if (_permissionGranted == null) {
+      try {
+        granted = await queryPermission();
+      } catch (_) {
+        granted = true; // 查询链路失败按可用降级(queryPermission 同口径)
+      }
+    }
+    if (!granted) {
+      AppLog.info('notifier', '上传提醒跳过:通知权限未授予');
+      return;
+    }
+    await _send(title, body);
+  }
+
   /// 真实通知出口:自增 id 逐条发(聚合后量小,无需 dedup);失败只记日志。
   Future<void> _send(String title, String body) async {
     try {

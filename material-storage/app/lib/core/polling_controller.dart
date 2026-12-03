@@ -12,6 +12,8 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 
 import 'api/ms_api.dart';
+import '../models/notification.dart' show NotificationItem;
+import '../services/notifier.dart' show Notifier;
 import 'session.dart';
 
 abstract class PollingController extends ChangeNotifier
@@ -100,9 +102,20 @@ abstract class PollingController extends ChangeNotifier
 /// UnreadPoller — 通知未读数轮询(§8.7):30s `GET /notifications?limit=1`
 /// 取 unread_count(web useNotificationsUnread 同款),驱动我的 tab badge
 /// 与我的页「通知」入口红点(全局未读,无逐项目口径)。
+///
+/// F15 增强(project-subscription-notify):未读数较上次**上涨**时追加一次
+/// `GET /notifications?limit=10`,筛「未读 + kind=upload_alert + id 未记录过
+/// 且晚于水位」逐条经 [Notifier.I.sendUploadAlert] 弹本地横幅(**前台语义,
+/// 不受传输通知「后台才发」口径影响**)。防轰炸两道闸(既有 badge 计数/
+/// 徽标行为零变化,未上涨的拍不追加任何请求):
+/// ① 冷启动首拍(起轮/登出重登/回前台第一拍)只吸收 top-1 建基线不弹
+///    ——登录带积压/后台积压不整批轰炸(后台不弹=方案 D1 已知边界);
+/// ② 时间水位 = 已观察到的最新通知 created_at(未上涨拍顺手吸收 top-1);
+///    扫描只弹晚于水位的条目,水位前(会话开启前)的历史未读永不补弹。
+/// 登出/进后台停轮即复位三态。60s/项目去重由服务端承担,客户端按 id 防重。
 class UnreadPoller extends PollingController {
   /// [sessionOverride] 仅供测试注入隔离实例;生产恒绑全局 [session]。
-  UnreadPoller({Session? sessionOverride, this.api})
+  UnreadPoller({Session? sessionOverride, this.api, this.uploadAlertSink})
       : _session = sessionOverride ?? session;
 
   final Session _session;
@@ -110,7 +123,20 @@ class UnreadPoller extends PollingController {
   /// 测试注入的 API(优先);生产为 null → 读 session.api(探活后才就绪)。
   final MsApi? api;
 
+  /// 上传提醒横幅出口注入点(测试收集断言用,零平台通道);
+  /// null = [Notifier.I.sendUploadAlert](真实插件通道)。
+  final Future<void> Function(String title, String body)? uploadAlertSink;
+
   int _unreadCount = 0;
+
+  /// 已弹/已记录的 upload_alert 通知 id(进程内;stop() 清)。
+  final Set<String> _seenAlertIds = <String>{};
+
+  /// 已观察到的最新通知 created_at(水位;null=尚无观察)。
+  String? _alertWatermark;
+
+  /// 冷启动首拍标记(stop() 复位 → 重登/回前台重新吸收基线)。
+  bool _coldTick = true;
 
   /// 当前全局未读数;写入即广播(badge/红点 AnimatedBuilder 重建)。
   int get unreadCount => _unreadCount;
@@ -132,6 +158,10 @@ class UnreadPoller extends PollingController {
     // P2-5:登出/401 停轮即清零复位 —— 防重登后、首轮 tick 落地前
     // 短暂显示上一账号的计数(进后台停轮同样复位,回前台 refreshNow 立即重拉)。
     unreadCount = 0;
+    // F15:横幅扫描态一并复位 —— 重登/回前台重新冷启动基线(历史不补弹)。
+    _seenAlertIds.clear();
+    _alertWatermark = null;
+    _coldTick = true;
   }
 
   @override
@@ -141,7 +171,60 @@ class UnreadPoller extends PollingController {
     // silent:未读数轮询失败由下一拍自愈,不触发全局报错页(30s 连环失败
     // 会让 3s 冷却窗形同虚设,D6 初衷失效)。
     final list = await api.notifications.list(limit: 1, silent: true);
-    unreadCount = list.unreadCount;
+    final prev = _unreadCount;
+    unreadCount = list.unreadCount; // 既有 badge 行为零变化
+    final cold = _coldTick;
+    _coldTick = false;
+    if (list.unreadCount <= prev) {
+      _absorb(list.items); // 未上涨:顺手吸收 top-1 建水位,历史 id 不滞留
+      return;
+    }
+    if (cold) {
+      // 冷启动首拍即上涨(登录带积压/后台积压):只立基线不扫描不弹
+      _absorb(list.items);
+      return;
+    }
+    await _scanUploadAlerts(api); // 上涨 → 扫描弹横幅
+  }
+
+  /// 吸收 top-1 观察:记 id(永不弹)+ 推进水位(最新 created_at)。
+  void _absorb(Iterable<NotificationItem> items) {
+    for (final n in items) {
+      _seenAlertIds.add(n.id);
+      final t = n.createdAt;
+      if (t.isNotEmpty &&
+          (_alertWatermark == null || _isAfter(t, _alertWatermark!))) {
+        _alertWatermark = t;
+      }
+    }
+  }
+
+  /// 未读上涨 → 拉最近 10 条筛「未读 upload_alert + 未记录过 + 晚于水位」
+  /// 逐条弹横幅。扫描失败静默:badge 已更新,横幅错过本轮,下一拍上涨自愈。
+  Future<void> _scanUploadAlerts(MsApi api) async {
+    try {
+      final page = await api.notifications.list(limit: 10, silent: true);
+      for (final n in page.items) {
+        if (n.kind != 'upload_alert' || !n.isUnread) continue;
+        if (!_seenAlertIds.add(n.id)) continue; // 已弹/已记过
+        final wm = _alertWatermark;
+        if (wm != null && !_isAfter(n.createdAt, wm)) {
+          continue; // 水位前(会话开启前)的历史未读不补弹
+        }
+        final sink = uploadAlertSink ?? Notifier.I.sendUploadAlert;
+        await sink(n.title, n.body ?? '');
+      }
+    } catch (_) {
+      // 静默自愈(与未读数轮询同哲学):不进全局报错页
+    }
+  }
+
+  /// created_at 先后比较(ISO 同构串直接字典序即时间序;解析失败回落字典序)。
+  static bool _isAfter(String a, String b) {
+    final ta = DateTime.tryParse(a);
+    final tb = DateTime.tryParse(b);
+    if (ta != null && tb != null) return ta.isAfter(tb);
+    return a.compareTo(b) > 0;
   }
 }
 

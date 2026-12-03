@@ -88,6 +88,15 @@ class MePage extends StatelessWidget {
                   // badge 从严:仅 is_system_admin 挂待审数(入口人人可见)
                   ApprovalsTile(badgeEnabled: me?.isSystemAdmin ?? false),
                   const NotificationsTile(),
+                  // project-subscription-notify F17:我的订阅(关注项目的
+                  // 素材上传提醒,增删改见订阅页)
+                  AppRow(
+                    leading: const Icon(Icons.notifications_active_outlined),
+                    title: '我的订阅',
+                    subtitle: '关注项目的素材上传提醒',
+                    onTap: () =>
+                        Navigator.of(context).pushNamed('/subscriptions'),
+                  ),
                   const MyPermissionsTile(),
                   if (me?.isProjectDeleter ?? false)
                     AppRow(

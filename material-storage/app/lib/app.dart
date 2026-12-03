@@ -41,6 +41,7 @@ import 'features/settings/mcp_tokens_page.dart';
 import 'features/settings/settings_page.dart';
 import 'features/projects/deleted_projects_page.dart';
 import 'features/shell/home_shell.dart';
+import 'features/subscriptions/subscriptions_page.dart';
 import 'theme/app_theme.dart';
 import 'theme/context_tk.dart';
 import 'theme/theme_controller.dart';
@@ -182,6 +183,12 @@ class _MsAppState extends State<MsApp> {
               // B7:我的权限(项目角色 + 已批准临时授权)
               return MaterialPageRoute(
                 builder: (_) => const MyPermissionsPage(),
+              );
+            case '/subscriptions':
+              // project-subscription-notify F17:我的订阅(关注项目的素材
+              // 上传提醒;增删改+渠道/webhook 配置,入口=我的页协作组)
+              return MaterialPageRoute(
+                builder: (_) => const SubscriptionsPage(),
               );
             case '/settings':
               // 2026-11-19 settings-mcp-collapse F7:App 设置页

@@ -1,11 +1,13 @@
 /// 审计展示常量(B8;web AdminAuditPage EVENT_TYPES / labels.ts 映射对齐):
-/// 事件类型筛选全集(70 项含『全部』= 69 个事件类型,后端任意字符串精确匹配
+/// 事件类型筛选全集(71 项含『全部』= 70 个事件类型,后端任意字符串精确匹配
 /// 无白名单——新增写入点须回补)与粗分类配色(details 键中文 label 桌面已有,
 /// 移动端挑高频键白名单,缺省回落裸键)。
-/// 计数注释 2026-11-20 手机号绑定/短信找回密码批次 +5('phone_code_sent'/
-/// 'sms_send_failed'/'phone_bound'/'phone_reset_denied'/'password_reset_via_phone')
-/// 时按实数更正:web AdminAuditPage.tsx 同为 69 事件+『全部』=70;两者事件映射键数
+/// 计数注释 2026-12-03 项目订阅批次 +1('subscription_changed')时按实数更正:
+/// web AdminAuditPage.tsx 同为 70 事件+『全部』=71;两者事件映射键数
 /// 不同(web labels.ts 多 4 个历史死键,App 无),勿互抄。
+/// 前值 2026-11-20 手机号绑定/短信找回密码批次 +5('phone_code_sent'/
+/// 'sms_send_failed'/'phone_bound'/'phone_reset_denied'/'password_reset_via_phone')
+/// 时更正为 69 事件+『全部』=70。
 /// 前值 2026-10-30 MCP 素材服务 +3 时更正为 64 事件+『全部』=65;
 /// 2026-10-28 风控模块 +1 时更正为 61 事件+『全部』=62。
 library;
@@ -53,6 +55,8 @@ const kAuditEventTypes = <String>[
   'folder_renamed', 'folder_moved', 'asset_batch_moved',
   // MCP 素材服务(2026-10-30):令牌签发/吊销 + 通道设置变更(仅代码,本轮不发版)
   'token_created', 'token_revoked', 'mcp_settings_changed',
+  // 项目订阅(2026-12-03):订阅增/改/删统一事件(details.action 三态)
+  'subscription_changed',
 ];
 
 /// event_type → 中文 label(app-polish F7;web labels.ts EVENT_TYPE_LABEL 同
@@ -133,6 +137,8 @@ const kAuditEventLabels = <String, String>{
   'phone_bound': '手机号绑定/换绑',
   'phone_reset_denied': '找回密码验证码拒发',
   'password_reset_via_phone': '手机号找回重置密码',
+  // 项目订阅(2026-12-03;web labels.ts 同文案)
+  'subscription_changed': '订阅变更',
 };
 
 /// event_type → 展示文案(F7 接入点共用):缺 key 回落 raw token。
