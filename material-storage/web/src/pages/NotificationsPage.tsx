@@ -16,6 +16,7 @@ import { useNotifications, useMarkNotificationsRead } from '../api/hooks';
 import {
   isDesktopNotifyEnabled, isSupported, requestPermission, setDesktopNotifyEnabled,
 } from '../lib/desktopNotify';
+import { linkToRouterPath } from '../lib/linkPath';
 import { NOTIFICATION_KIND_LABEL, tlabel } from '../lib/labels';
 import type { NotificationItem } from '../api/types';
 
@@ -118,10 +119,10 @@ export default function NotificationsPage() {
   };
 
   const open = (n: NotificationItem) => {
-    // 点击跳对应资源;link 是 web 站内路径(如 /approvals、/projects/...、/s/<token>)
+    // 点击跳对应资源;link 是完整 URL(后端 _web_url = 冻结内网 base + 路径),
+    // 统一经 linkToRouterPath 收口成站内路径(完整 URL 在公网/HTTPS 入口会跳错内网地址)
     if (n.link) {
-      const path = n.link.replace(/^\/ms-static\/web/, '') || '/';
-      navigate(path);
+      navigate(linkToRouterPath(n.link));
     }
     if (!n.read_at) markRead.mutate({ ids: [n.id] });
   };

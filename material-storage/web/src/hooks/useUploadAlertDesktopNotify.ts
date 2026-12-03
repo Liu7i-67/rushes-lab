@@ -18,6 +18,7 @@ import { useMarkNotificationsRead, useNotificationsUnread } from '../api/hooks';
 import {
   getPermission, isDesktopNotifyEnabled, isSupported, showDesktopNotification,
 } from '../lib/desktopNotify';
+import { linkToRouterPath } from '../lib/linkPath';
 import type { NotificationsList } from '../api/types';
 
 // 上次见到的未读数(模块级:路由切换/页面卸载重进不重置,防旧通知重弹);
@@ -65,8 +66,8 @@ export function useUploadAlertDesktopNotify(enabled: boolean): void {
         for (const n of fresh) {
           seenAlertIds.add(n.id);
           showDesktopNotification(n.title, n.body ?? undefined, () => {
-            // 通知中心列表行同款:剥 basename 前缀跳转 + 标已读
-            if (n.link) navigate(n.link.replace(/^\/ms-static\/web/, '') || '/');
+            // 通知中心列表行同款:link 完整 URL 经 linkToRouterPath 收口成站内路径 + 标已读
+            if (n.link) navigate(linkToRouterPath(n.link));
             if (!n.read_at) markRead.mutate({ ids: [n.id] });
           });
         }
