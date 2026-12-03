@@ -1,20 +1,22 @@
 /**
  * /admin/stats — 统计面板(2026-11-06 统计面板方案 §5.1)。
  *
- * 模块卡片列表:既有「使用统计」迁入 + 新增「文件上传数量统计」,子模块各自独立控权:
+ * 模块卡片列表:既有「使用统计」迁入 + 「文件上传数量统计」+ 「文件数量统计」
+ * (2026-12-03),子模块各自独立控权:
  * - 「使用统计」卡片按 me.is_usage_stats_viewer ?? me.is_system_admin 显隐;
  * - 「文件上传数量统计」卡片按 me.is_upload_stats_viewer ?? me.is_system_admin 显隐;
+ * - 「文件数量统计」卡片显隐同 upload flag(D1:同一数据域同一敏感级,不新增授权);
  * - 面板自身入口由 chip 三态门(is_stats_viewer ?? is_system_admin)控制;直达 URL
- *   或持面板 flag 但两卡片皆无权限时,渲染 Alert「无可用的统计模块,请联系管理员开通」
+ *   或持面板 flag 但三卡片皆无权限时,渲染 Alert「无可用的统计模块,请联系管理员开通」
  *   (体验层守卫,后端 403 兜底同现状双层模式;me 未就绪时不拦)。
  */
 import { Alert } from 'antd';
 import { useNavigate } from 'react-router-dom';
-import { Activity, ChevronRight, Upload } from 'lucide-react';
+import { Activity, ChevronRight, Files, Upload } from 'lucide-react';
 import { useMe } from '../api/hooks';
 import { useCompactViewport } from '../lib/use-viewports';
 
-/** 无可用模块时的体验层守卫(直达 URL / 两子 flag 皆无,同款 Alert)。*/
+/** 无可用模块时的体验层守卫(直达 URL / 三子 flag 皆无,同款 Alert)。*/
 function NoModuleAlert() {
   return (
     <div className="ms-enter" style={{ maxWidth: 520 }}>
@@ -32,13 +34,15 @@ export default function AdminStatsPanelPage() {
   const navigate = useNavigate();
   const compact = useCompactViewport();
 
-  // 三个口径消费侧 `?? is_system_admin` 回落(旧后端无字段时 admin 行为不变)
+  // 四个口径消费侧 `?? is_system_admin` 回落(旧后端无字段时 admin 行为不变)
   const canEnter = (me?.is_stats_viewer ?? me?.is_system_admin) === true;
   const showUsage = (me?.is_usage_stats_viewer ?? me?.is_system_admin) === true;
   const showUpload = (me?.is_upload_stats_viewer ?? me?.is_system_admin) === true;
+  // 文件数量统计与上传统计同 flag(D1:同一 assets 数据域同一敏感级,复用授权不新增配置面)
+  const showAsset = (me?.is_upload_stats_viewer ?? me?.is_system_admin) === true;
 
   // 体验层守卫(me 未就绪不拦,交给后端 403 → 全局静默,照 AdminUsageStatsPage 双层模式)
-  if (me && (!canEnter || (!showUsage && !showUpload))) {
+  if (me && (!canEnter || (!showUsage && !showUpload && !showAsset))) {
     return <NoModuleAlert />;
   }
 
@@ -56,6 +60,13 @@ export default function AdminStatsPanelPage() {
       icon: <Upload size={20} strokeWidth={1.8} />,
       title: '文件上传数量统计',
       desc: '按项目统计生活图文 / 口播视频 / 生活视频 / 其他分类计数,支持时间范围筛选与全项目汇总',
+    }] : []),
+    ...(showAsset ? [{
+      key: 'asset-stats',
+      to: '/admin/asset-stats',
+      icon: <Files size={20} strokeWidth={1.8} />,
+      title: '文件数量统计',
+      desc: '按项目统计当前文件数量(生活图文 / 口播视频 / 生活视频 / 其他),实时汇总全部项目',
     }] : []),
   ];
 

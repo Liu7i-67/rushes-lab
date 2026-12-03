@@ -1540,6 +1540,40 @@ export const useUploadStats = (params: UploadStatsParams | null) =>
     placeholderData: keepPreviousData,
   });
 
+// ─── 文件数量统计(2026-12-03 文件数量统计;GET /api/v1/admin/stats/assets,
+//     require_upload_stats_viewer 同款合取口径)──────────────────────────────────
+// 无时间参数 = 当前库存:含全部历史资产(软删资产不计数,恢复后重新计数;
+// 归档 / 已删项目不进任何口径);分类口径与文件上传数量统计完全一致(D3)。
+/** 项目 id 列表(缺省/空 = 全部 in-scope 项目);**无任何日期字段**(库存口径)。 */
+export interface AssetStatsParams {
+  /** **序列化铁律**(照 UploadStatsParams):hook 内先 `join(',')` 成单字符串再交
+   *  axios —— 契约是单参数逗号串;数组直接交 axios 默认序列化为
+   *  `project_ids[]=a&project_ids[]=b`,后端键名不匹配拿到 None → 按「缺省=全部」
+   *  返回,用户选了项目却查全部的静默错误。 */
+  projectIds?: string[];
+}
+
+// 响应形状与上传统计完全同形(后端复用 UploadStatsOut/Row/Totals 同一 schema,
+// OpenAPI 单 schema 双端点共用;前端类型别名复用,不复制定义 —— 两页数字可互相验证)
+export type AssetStatsRow = UploadStatsRow;
+export type AssetStatsOut = UploadStatsOut;
+
+/** GET /api/v1/admin/stats/assets。params 传 null = 不启用(手动触发门:查询前
+ *  恒 null,点「查询」才 setState 传参);参数整体进 queryKey,keepPreviousData
+ *  保旧数据切参不白屏(照 useUploadStats)。 */
+export const useAssetStats = (params: AssetStatsParams | null) =>
+  useQuery({
+    queryKey: ['admin-asset-stats', params],
+    queryFn: async () =>
+      (await http.get<AssetStatsOut>('/api/v1/admin/stats/assets', {
+        params: params === null ? {} : {
+          ...(params.projectIds?.length ? { project_ids: params.projectIds.join(',') } : {}),
+        },
+      })).data,
+    enabled: params !== null,
+    placeholderData: keepPreviousData,
+  });
+
 // ─── 登录风控(2026-10-28;GET /api/v1/admin/risk/locks,require_system_admin)──
 // 只读快照(拉取式):项目 QueryClient 全局 refetchOnWindowFocus: false + staleTime 30s,
 // **不开轮询、不开聚焦刷新**,列表更新只靠挂载拉取与页面手动「刷新」按钮(方案 D1;

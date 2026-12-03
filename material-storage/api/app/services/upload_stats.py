@@ -3,6 +3,12 @@
 依托 assets 单表(无类型列,分类由 content_type + filename/当前所在目录推导)做只读
 聚合,不新建表、不写埋点;回答「窗口内每项目四分类各上传多少 + 全选汇总」。
 
+双职责(2026-12-03 asset-count-stats §3,D4 单点复用,严禁复制一份无窗口查询):
+stats() 的 from_dt/to_dt **同给** = 文件上传统计(时间窗内上传量,created_at
+半开区间谓词);**双 None** = 文件数量统计(routers/asset_stats.py 挂
+GET /api/v1/admin/stats/assets):当前库存,不加任何 created_at 谓词、含全部
+历史资产 —— 权限/分类/行集合/排序/summary 口径与窗口版完全一致(§8 D1/D3)。
+
 约定(需求 docs/qdev/2026-11-06-stats-panel-upload-stats.md):
 - 分类规则只在 SQL 实现(单点,无 Python 双实现,方案 D4):CASE 规则序
   livp > 口播视频 > 生活视频 > 图片,单条 sa.case 每条资产恰好落一桶,
@@ -177,8 +183,8 @@ class UploadStatsService:
     async def stats(
         self,
         *,
-        from_dt: datetime,
-        to_dt: datetime,
+        from_dt: datetime | None = None,
+        to_dt: datetime | None = None,
         project_ids: list[uuid.UUID] | None,
         user_subject: str,
         is_admin: bool,
@@ -188,7 +194,15 @@ class UploadStatsService:
 
         project_ids:None = 全部 in-scope;显式给出时对宇宙与补充项目一律取交集,
         不可见/归档/软删 id 静默丢弃(D7/§4.4)。
+        时间窗双职责(2026-12-03,D4):from_dt/to_dt 同给 = 上传统计窗口
+        (created_at 半开区间);双 None = 文件数量统计(当前库存,无时间谓词,
+        含全部历史资产)。同给同缺,单 None 属内部编程错误(方法头守卫拦截,
+        路由层不会触发)。
         """
+        if (from_dt is None) != (to_dt is None):
+            raise ValueError(
+                "from_dt/to_dt 必须同给同缺(单 None = 内部编程错误,路由层不会触发)",
+            )
         folder_filter, zero_reachable = await self._folder_filter(
             user_subject=user_subject, is_admin=is_admin, permissions=permissions,
         )
@@ -221,6 +235,12 @@ class UploadStatsService:
         if not zero_reachable:
             # 零可达 folder → 跳过计数 SQL,rows 仍按宇宙零填充(rows 恒返回数组,
             # 宇宙为空时为 [],勿造 sentinel,§4.4)
+            # 时间窗谓词(2026-12-03 双职责):同给 = 上传统计(created_at 半开
+            # 区间 [from_dt, to_dt));双 None = 文件数量统计(当前库存)→ 不加
+            # 任何时间谓词,含全部历史资产。后读者勿当遗漏「补回」。
+            time_preds: tuple[ColumnElement[bool], ...] = ()
+            if from_dt is not None and to_dt is not None:
+                time_preds = (Asset.created_at >= from_dt, Asset.created_at < to_dt)
             count_stmt = (
                 select(
                     Folder.project_id,
@@ -239,8 +259,7 @@ class UploadStatsService:
                     Asset.deleted_at.is_(None),  # 软删不计数(D6;彻底删已无行)
                     Project.is_archived.is_(False),  # 归档/软删项目不计(D3;admin
                     Project.deleted_at.is_(None),  #   分支同样适用,不因直通而放宽)
-                    Asset.created_at >= from_dt,  # 半开区间 [from_dt, to_dt)
-                    Asset.created_at < to_dt,
+                    *time_preds,  # 半开区间 [from_dt, to_dt);双 None = 无时间谓词
                     folder_filter,
                 )
                 .group_by(Folder.project_id, Project.code, Project.name)
