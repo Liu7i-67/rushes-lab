@@ -1,9 +1,7 @@
 /// 安卓实况图(Motion Photo)下载编排(2026-11-02 方案 §5.4,步骤号即文档步骤):
 /// 独立于 D1 矩阵(「单产物多级降级链」形状不同,planSaveRoutes 不动,回滚面最小)。
-/// -1 小米机型分流(composer:null→照旧 flm/false→fallbackLegacyDownload D1 双落盘/true→SDK 通道合成)→
-/// -1.5 oplus 分流(composer:null=非 realme/非 Android/probe 异常→照旧 flm;true=realme 专用纯 Dart 合成器,2026-11-30 方案)→
-/// 0/1 大小/空间闸门(不过→D1 回落 runLegacyDownloadJob,不经 runDownloadJob 顶部
-/// motion 分流防 capable 机重入死循环)→ 2 下载原始档(进度映射 [0,0.95];fetch 网络
+/// -1 小米 / -1.5 oplus(realme) / -1.6 vivo(含 iQOO,2026-12-04 方案 A)→ 0/1 闸门
+/// (不过→D1 回落 runLegacyDownloadJob,不经 runDownloadJob 顶部防 capable 重入)→ 2 下载原始档(进度映射 [0,0.95];fetch 网络
 /// 异常=任务失败外溢,残缺临时不进 D1)→ 3 解包分诊(jpg+mp4 快路径 / heic/mov/png
 /// 补抓 variant=unpacked(仅 404 走 D1,motion_photo_refetch.dart 拆件)/ 无视频或
 /// m4v 静图退化)→ 4 flm 合成 → 三段定点读自校验(motion_photo_verify.dart 拆件)→
@@ -27,16 +25,12 @@ import 'legacy_download.dart' show fallbackLegacyDownload, finishDownloadSave;
 import 'livp.dart' show LivpService;
 import 'media_save.dart';
 import 'motion_photo_oplus.dart' show OplusComposer, defaultOplusComposer;
-import 'motion_photo_refetch.dart'
-    show
-        RefetchArtifacts,
-        RefetchSink,
-        motionExtOf,
-        motionFirstSegmentProgress,
-        refetchUnpackedInputs;
+import 'motion_photo_refetch.dart';
 import 'motion_photo_save_gallery.dart'
     show defaultEnsureGalleryPermission, defaultSaveMotionImage;
 import 'motion_photo_verify.dart';
+import 'motion_photo_vivo.dart' show VivoComposer, defaultVivoComposer;
+import 'motion_photo_vivo_format.dart' show kVivoMediaExtInfoBox;
 import 'motion_photo_xiaomi.dart';
 import 'notifier.dart';
 
@@ -69,20 +63,25 @@ Future<void> runMotionPhotoDownload({
   MotionPhotoGenerator? generate,
   XiaomiComposer? xiaomiComposer,
   OplusComposer? oplusComposer,
+  VivoComposer? vivoComposer,
   Future<bool> Function()? ensureGalleryPermission,
   Future<AssetEntity?> Function(String path, String title)? saveImage,
 }) async {
-  // ── 步骤 -1:小米分流(null=非 xiaomi/非 Android/通道异常→照旧 flm;false→D1 双落盘;true→换通道合成)──
+  // ── 步骤 -1/-1.5/-1.6:厂商分流(优先级 xiaomi > oplus > vivo > 注入 > flm)──
   final xiaomi = await (xiaomiComposer ?? defaultXiaomiComposer())();
   if (xiaomi != null && !xiaomi.supported) {
     return fallbackLegacyDownload(asset, onProgress, token, io);
   }
-  // ── 步骤 -1.5:oplus 分流(null=非 realme/非 Android/probe 异常→照旧 flm;true=realme 纯 Dart 合成器)──
   final oplus = await (oplusComposer ?? defaultOplusComposer())();
-  // 生成器选择链(显式优先级 xiaomi > oplus > 注入 > flm,D8)
+  final vivo = await (vivoComposer ?? defaultVivoComposer())();
+  final useVivo =
+      xiaomi?.generate == null &&
+      oplus?.generate == null &&
+      vivo?.generate != null;
   final doGenerate =
       xiaomi?.generate ??
       oplus?.generate ??
+      vivo?.generate ??
       generate ??
       defaultMotionPhotoGenerator();
   final ensurePerm = ensureGalleryPermission ?? defaultEnsureGalleryPermission;
@@ -271,15 +270,19 @@ Future<void> runMotionPhotoDownload({
   if (xiaomiOracle != null && !await xiaomiOracle(product.path)) {
     return d1('小米产物语义校验未过(SDK oracle)');
   }
-  // 自校验(下沉件 verifyMotionProductWithInputs):校验不过 → D1
+  // 自校验(下沉件 verifyMotionProductWithInputs):vivo 支路允许末尾 92B ext box;校验不过 → D1
   final verifyFailReason = await verifyMotionProductWithInputs(
     product: product,
     composeImage: composeImage,
     composeVideo: composeVideo,
+    optionalVideoTail: useVivo ? kVivoMediaExtInfoBox : null,
   );
   if (verifyFailReason != null) {
-    return d1(xiaomi == null ? verifyFailReason
-        : '$verifyFailReason(SDK oracle 已过——字节校验形态分歧,T3 校准点)');
+    return d1(
+      xiaomi == null
+          ? verifyFailReason
+          : '$verifyFailReason(SDK oracle 已过——字节校验形态分歧,T3 校准点)',
+    );
   }
   // 入相册:title 基名必须 .jpg 结尾(MIME 推断),DISPLAY_NAME/MIME 取自 title,产物随机名不影响落地名;不传 relativePath(缺省=MediaStore Images 默认
   // Pictures/ 根,同 D1 静图路落点);同名系统自动加后缀(刻意不用 media_store_plus:其同名=先删后插覆盖替换,跨夹同名先后下载会静默丢旧文件)

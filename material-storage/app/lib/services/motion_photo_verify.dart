@@ -27,38 +27,80 @@ import 'motion_photo.dart' show extractMotionXmp, minVideoBytes, xmpHeadWindow;
 
 /// 三段定点读自校验(纯判定,不落盘;[imageTail]/[videoHead] 为**输入侧**
 /// 主图尾段/视频头段,由编排层在合成前定点读出;[videoLength] 为输入 mp4
-/// 长度;产物无 trailer,videoEnd=文件尾)。任何 IO/解析异常 → false
-/// (fail-safe,走 D1)。
+/// 长度;产物无 trailer,videoEnd=文件尾)。[optionalVideoTail] 非空时(vivo
+/// 支路追加 92B `vivoMediaExtInfo` 顶层 uuid box),允许 `xmp.videoBytes` 等于
+/// `videoLength` 或 `videoLength + optionalVideoTail.length`(后者额外逐字节校验
+/// 产物末尾与 `optionalVideoTail` 一致)。任何 IO/解析异常 → false(fail-safe)。
 Future<bool> verifyMotionPhotoProduct(
   File product, {
   required List<int> imageTail,
   required List<int> videoHead,
   required int videoLength,
+  List<int>? optionalVideoTail,
+}) async =>
+    (await _verifyMotionPhotoProductReason(
+      product,
+      imageTail: imageTail,
+      videoHead: videoHead,
+      videoLength: videoLength,
+      optionalVideoTail: optionalVideoTail,
+    )) ==
+    null;
+
+/// 内部带原因版三段定点读自校验:null=通过;非空=具体失败项(供日志精准分诊)。
+Future<String?> _verifyMotionPhotoProductReason(
+  File product, {
+  required List<int> imageTail,
+  required List<int> videoHead,
+  required int videoLength,
+  List<int>? optionalVideoTail,
 }) async {
   try {
     final size = await product.length();
-    if (size <= 0) return false;
+    if (size <= 0) return '产物为空';
     // ① 头 256KB XMP 段(产物 XMP 必在头部;包 A 同一解析内核)
     final windowEnd = size < xmpHeadWindow ? size : xmpHeadWindow;
     final xmp = extractMotionXmp(await readFileRange(product, 0, windowEnd));
-    if (xmp == null) return false;
+    if (xmp == null) return 'XMP 缺失或未命中 MotionPhoto';
     final n = xmp.videoBytes;
-    if (n < minVideoBytes) return false; // 守卫:防 XMP 残留小值误判
+    if (n < minVideoBytes) return 'XMP videoBytes 过小($n)';
     final videoStart = size - n;
-    if (videoStart <= xmp.xmpEnd || videoStart >= size) return false; // 区间
-    // ② video 长度与 ftyp 头比对
-    if (videoLength != n) return false;
+    if (videoStart <= xmp.xmpEnd || videoStart >= size) {
+      return 'video 区间越界(start=$videoStart,xmpEnd=${xmp.xmpEnd},size=$size)';
+    }
+    // ② video 长度、可选附加尾块与 ftyp 头比对
+    final lenExact = videoLength == n;
+    final lenWithTail =
+        optionalVideoTail != null &&
+        optionalVideoTail.isNotEmpty &&
+        videoLength + optionalVideoTail.length == n;
+    if (!lenExact && !lenWithTail) {
+      return 'video 长度失配(XMP=$n,输入=$videoLength)';
+    }
+    if (lenWithTail) {
+      final vTail = await readFileRange(
+        product,
+        size - optionalVideoTail.length,
+        size,
+      );
+      if (!bytesEqual(vTail, optionalVideoTail)) {
+        return 'video 附加尾块失配';
+      }
+    }
     final vHead = await readFileRange(product, videoStart, videoStart + 8);
-    if (!bytesEqual(vHead, videoHead)) return false;
+    if (!bytesEqual(vHead, videoHead)) return 'video ftyp 头失配';
     // ③ image 段尾确定性比对(误命中截断点在图中间 → 输出尾段≠输入尾段)
     final iTail = await readFileRange(
       product,
       videoStart - imageTail.length,
       videoStart,
     );
-    return bytesEqual(iTail, imageTail);
-  } catch (_) {
-    return false;
+    if (!bytesEqual(iTail, imageTail)) {
+      return 'image 尾段失配(ftyp 误命中静默损坏兜底)';
+    }
+    return null;
+  } catch (e) {
+    return '定点读异常:$e';
   }
 }
 
@@ -134,21 +176,23 @@ Future<String?> guardFastPathInputs(File image, File video) async {
 }
 
 /// 产物自校验收口束(§5.4 步骤 4b 合成后的自校验调用侧):产物内核内部全兜
-/// (任何异常→false);输入侧定点读(尾段/头段/长度)在此同款收口——IO 异常
+/// (任何异常→reason);输入侧定点读(尾段/头段/长度)在此同款收口——IO 异常
 /// 按「校验失败」走 D1。
 Future<String?> verifyMotionProductWithInputs({
   required File product,
   required File composeImage,
   required File composeVideo,
+  List<int>? optionalVideoTail,
 }) async {
   try {
-    final ok = await verifyMotionPhotoProduct(
+    final fail = await _verifyMotionPhotoProductReason(
       product,
       imageTail: await fileTailBytes(composeImage, 32),
       videoHead: await fileHeadBytes(composeVideo, 8),
       videoLength: await composeVideo.length(),
+      optionalVideoTail: optionalVideoTail,
     );
-    if (!ok) return '合成产物自校验失败(ftyp 误命中静默损坏兜底)';
+    if (fail != null) return '合成产物自校验失败($fail)';
   } catch (e) {
     return '自校验输入定点读异常,按校验失败处理:$e';
   }

@@ -31,6 +31,8 @@ import 'package:ms_app/services/downloads.dart';
 import 'package:ms_app/services/media_save.dart';
 import 'package:ms_app/services/motion_photo_oplus.dart' show OplusComposer;
 import 'package:ms_app/services/motion_photo_save.dart';
+import 'package:ms_app/services/motion_photo_vivo.dart'
+    show VivoComposer, composeVivoMotionPhotoFile;
 import 'package:ms_app/services/motion_photo_xiaomi.dart' show XiaomiComposer;
 
 import '../core/session_restore_log_test.dart' show captureLogs;
@@ -273,6 +275,16 @@ OplusComposer oplusSupported({
 }) =>
     () async => (supported: true, generate: gen);
 
+/// supported=true 的 vivo composer 假件(步骤 -1.6 注入缝,2026-12-04 方案 A)。
+VivoComposer vivoSupported({
+  required Future<String> Function({
+    required String imagePath,
+    required String videoPath,
+  })
+  gen,
+}) =>
+    () async => (supported: true, generate: gen);
+
 void main() {
   late FakeIo io;
   late FakeSavers savers;
@@ -286,6 +298,7 @@ void main() {
     Asset? withAsset,
     XiaomiComposer? xiaomiComposer,
     OplusComposer? oplusComposer,
+    VivoComposer? vivoComposer,
   }) => runMotionPhotoDownload(
     asset:
         withAsset ?? _asset('IMG_0001.livp', size: 1000, ct: 'application/zip'),
@@ -304,6 +317,8 @@ void main() {
     // 步骤 -1.5 桩:null=非 realme(2026-11-30 方案:直接调用点统一显式
     // 注入,防 PC 宿主真触平台通道;经 runDownloadJob 的用例同上靠 probe 兜底)。
     oplusComposer: oplusComposer ?? () async => null,
+    // 步骤 -1.6 桩:null=非 vivo/iqoo(2026-12-04 方案 A)。
+    vivoComposer: vivoComposer ?? () async => null,
     ensureGalleryPermission: () async => granted,
     saveImage: (path, title) async {
       if (saveImageError != null) throw saveImageError!;
@@ -940,6 +955,145 @@ void main() {
       );
       expect(saved.single.$2, 'IMG_0001.jpg');
       expect(io.toasts.single, contains('实况图已存入相册'));
+    });
+  });
+
+  group('vivo composer 分流(步骤 -1.6,2026-12-04 方案 A)', () {
+    /// 真实可解码最小 JPEG(含非 motion XMP,复现 msapp.log flm 失效场景)。
+    List<int> jpegWithNonMotionXmp() {
+      const xml =
+          '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+          '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+          '<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+          'xmp:CreatorTool="Apple Photos"/>'
+          '</rdf:RDF></x:xmpmeta>';
+      final payload = [
+        ...utf8.encode('http://ns.adobe.com/xap/1.0/\x00'),
+        ...utf8.encode(xml),
+      ];
+      final segLen = payload.length + 2;
+      return <int>[
+        0xFF,
+        0xD8,
+        0xFF,
+        0xE1,
+        (segLen >> 8) & 0xFF,
+        segLen & 0xFF,
+        ...payload,
+        0xFF,
+        0xDA,
+        0x00,
+        0x04,
+        ...List.filled(40, 0x22),
+        0xFF,
+        0xD9,
+      ];
+    }
+
+    test('vivo 真合成器端到端(追加 92B vivoMediaExtInfo + 清理非 motion XMP)→ '
+        '自校验通过并入相册,不降级 D1', () async {
+      io = FakeIo(
+        originalBytes: _zip({
+          'IMG_0001.jpg': jpegWithNonMotionXmp(),
+          'IMG_0001.mp4': _mp4,
+        }),
+      );
+      await run(
+        vivoComposer: vivoSupported(
+          gen: ({required imagePath, required videoPath}) =>
+              composeVivoMotionPhotoFile(
+                imagePath: imagePath,
+                videoPath: videoPath,
+                outPath: '${io._root!.path}/vivo_out.jpg',
+              ),
+        ),
+      );
+      expect(generate.calls, isEmpty, reason: 'vivo 支路不触 flm');
+      expect(saved, hasLength(1));
+      expect(saved.single.$2, 'IMG_0001.jpg');
+      expect(io.toasts.single, contains('实况图已存入相册'));
+      expect(savers.galleryCalls, isEmpty);
+      expect(savers.downloadsCalls, isEmpty);
+    });
+
+    test('vivo generate 抛异常 → D1 收尾(双落盘+Downloads 原档)', () async {
+      final (lines, restore) = captureLogs();
+      addTearDown(restore);
+      final vivoFake = FakeGenerate(boom: true);
+      await run(
+        vivoComposer: vivoSupported(
+          gen: ({required imagePath, required videoPath}) => vivoFake.call(
+            imagePath: imagePath,
+            videoPath: videoPath,
+            root: io._root,
+          ),
+        ),
+      );
+      final d1Lines = lines.where((l) => l.contains('降级 D1')).toList();
+      expect(d1Lines, hasLength(1));
+      expect(d1Lines.single, contains('flm 合成异常'));
+      expect(saved, isEmpty);
+      expect(savers.galleryCalls, [GalleryAction.saveLivpPair]);
+      expect(savers.downloadsCalls, hasLength(1));
+    });
+
+    test('vivo 产物篡改(长度+92 但尾块不对)→ 自校验拦下走 D1', () async {
+      io = FakeIo(
+        originalBytes: _zip({
+          'IMG_0001.jpg': jpegWithNonMotionXmp(),
+          'IMG_0001.mp4': _mp4,
+        }),
+      );
+      final (lines, restore) = captureLogs();
+      addTearDown(restore);
+      await run(
+        vivoComposer: vivoSupported(
+          gen: ({required imagePath, required videoPath}) async {
+            final outPath = '${io._root!.path}/vivo_bad_tail.jpg';
+            await composeVivoMotionPhotoFile(
+              imagePath: imagePath,
+              videoPath: videoPath,
+              outPath: outPath,
+            );
+            final f = File(outPath);
+            final b = await f.readAsBytes();
+            b[b.length - 1] ^= 0xFF; // 破坏 92B ext box 末字节
+            await f.writeAsBytes(b, flush: true);
+            return outPath;
+          },
+        ),
+      );
+      final d1Lines = lines.where((l) => l.contains('降级 D1')).toList();
+      expect(d1Lines, hasLength(1));
+      expect(d1Lines.single, contains('合成产物自校验失败'));
+      expect(d1Lines.single, contains('video 附加尾块失配'));
+      expect(saved, isEmpty);
+      expect(savers.galleryCalls, [GalleryAction.saveLivpPair]);
+      expect(savers.downloadsCalls, hasLength(1));
+    });
+
+    test('优先级 oplus > vivo:双注入时 oplus 胜出且 vivo 零调用', () async {
+      final oplusFake = FakeGenerate();
+      final vivoFake = FakeGenerate();
+      await run(
+        oplusComposer: oplusSupported(
+          gen: ({required imagePath, required videoPath}) => oplusFake.call(
+            imagePath: imagePath,
+            videoPath: videoPath,
+            root: io._root,
+          ),
+        ),
+        vivoComposer: vivoSupported(
+          gen: ({required imagePath, required videoPath}) => vivoFake.call(
+            imagePath: imagePath,
+            videoPath: videoPath,
+            root: io._root,
+          ),
+        ),
+      );
+      expect(oplusFake.calls, hasLength(1));
+      expect(vivoFake.calls, isEmpty);
+      expect(saved.single.$2, 'IMG_0001.jpg');
     });
   });
 
