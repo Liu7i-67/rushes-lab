@@ -126,7 +126,14 @@ Future<void> main() async {
   errorReporter.install();
   // P8(mobile-ux-polish):传输完成系统通知初始化——失败静默降级为仅应用内
   // 提示;通知权限不在此请求(首次建传输任务时经 ensurePermission 弹)
-  Notifier.I.init();
+  // P8(mobile-ux-polish):传输完成系统通知初始化——失败静默降级为仅应用内
+  // 提示;通知权限不在此请求(首次建传输任务时经 ensurePermission 弹)。
+  // 2026-12-04 改 await(钉子):原 fire-and-forget 下,登录页 cookie 恢复链
+  // (探活→restore,LAN 上与 init 的插件 IPC 同量级)若先于 init 完成,
+  // PushBridge.syncSession→ensurePermission 会撞 _batcher==null 静默早退且
+  // 无重试触发点,系统权限请求永不发生(TestFlight 实证:device token 已
+  // 上报而 iOS 设置→通知无本 App 入口=从未请求过权限)。
+  await Notifier.I.init();
   // R4d(mobile-ux-polish-2):传输前台服务初始化(通信端口须在 runApp 前,
   // 插件要求;失败/非 Android 静默降级为无保活;启停随队列活跃任务联动)
   TransferForeground.I.init();

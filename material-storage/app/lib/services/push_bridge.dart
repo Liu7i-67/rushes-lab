@@ -102,6 +102,13 @@ class PushBridge {
         if (token != null && token.isNotEmpty) {
           _pendingToken = token;
           _reportToken();
+          // 追赶兜底(2026-12-04 TestFlight 实证钉子):cookie 恢复链若与
+          // Notifier.init 赛跑失败,syncSession 的权限补请已静默丢失(设置→
+          // 通知无入口=系统从未收到请求);token 回调必然晚于启动且已登录
+          // 才会走到上报,此处幂等补请一次(ensurePermission 有 asked 守卫)。
+          if (session.me != null) {
+            Notifier.I.ensurePermission().ignore();
+          }
         }
       case 'notificationTap':
         _handleTap();

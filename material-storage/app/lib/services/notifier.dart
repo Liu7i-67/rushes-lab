@@ -280,6 +280,9 @@ class Notifier {
       return; // 链路失败不视为拒绝,不弹引导
     }
     _permissionGranted = granted ?? true; // null=系统未给结论(<13/iOS)视为可用
+    // 结果落日志(2026-12-04 TestFlight 排查钉子:「发了没收到」要能区分
+    // 权限未授予(系统直接丢弃)与发送层问题;此前请求结果无处可查)
+    AppLog.info('notifier', '通知权限请求完成 granted=$_permissionGranted');
     if (!_permissionGranted!) {
       _guideShown = true; // 会话内至多一次(注入桩与真实弹窗同口径记一次)
       final guide = _guide;
