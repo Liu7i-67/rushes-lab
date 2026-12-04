@@ -27,14 +27,16 @@ from __future__ import annotations
 import base64
 import logging
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from aioapns import APNs, NotificationRequest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.tables import PushDeviceToken
 from app.settings import Settings, get_settings
+
+if TYPE_CHECKING:  # aioapns 只做注解;运行时严禁顶层 import(见下「懒 import」)
+    from aioapns import APNs, NotificationRequest
 
 log = logging.getLogger(__name__)
 
@@ -51,11 +53,20 @@ _apns_client: APNs | None = None
 def _get_apns_client(settings: Settings) -> APNs:
     """首次用时从 settings 构造 APNs client,之后复用(懒单例)。
 
+    **aioapns 必须 lazy import**(2026-12-04 dev 部署实证的钉子):本模块被
+    notifications → routers 顶层传递 import,若在模块顶层 import aioapns,
+    则「代码先行、pip 滞后」的部署(bind mount rsync + restart,镜像重建前)
+    会让 api/worker 直接 ModuleNotFoundError crash-loop,连「未配置=no-op」
+    都进不去。运行时 import 收敛在本函数与 ``_build_request``——仅当四项
+    凭证齐备真正要发时才需要包存在。
+
     前置:调用方已按 ``settings.apns_enabled`` 判过四项凭证齐备
     (b64 解码 / APNs() 构造异常由 send_to_user 的兜底 try 接住,不外抛)。
     """
     global _apns_client
     if _apns_client is None:
+        from aioapns import APNs  # 懒 import,钉子见 docstring
+
         key = base64.b64decode(settings.apns_key_p8_b64 or "").decode("utf-8")
         _apns_client = APNs(
             key=key,
@@ -89,6 +100,8 @@ def _build_request(
     }
     if link:
         message["link"] = link
+    from aioapns import NotificationRequest  # 懒 import,钉子见 _get_apns_client
+
     return NotificationRequest(device_token=token, message=message)
 
 

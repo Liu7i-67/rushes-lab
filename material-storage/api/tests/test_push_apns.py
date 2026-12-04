@@ -252,7 +252,11 @@ def test_get_apns_client_builds_once_with_kwargs(monkeypatch: pytest.MonkeyPatch
             created.append(kw)
             self.sentinel = object()
 
-    monkeypatch.setattr(push_apns, "APNs", FakeAPNs)
+    # 懒 import 钉子:_get_apns_client 函数内 from aioapns import APNs,
+    # 打桩点=aioapns 模块属性(打 push_apns.APNs 已无效——顶层不再 import)
+    import aioapns
+
+    monkeypatch.setattr(aioapns, "APNs", FakeAPNs)
     monkeypatch.setattr(push_apns, "_apns_client", None)  # monkeypatch 会还原 None
     settings = apns_settings(apns_use_sandbox=True)
 
