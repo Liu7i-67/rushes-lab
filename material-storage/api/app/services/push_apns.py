@@ -179,6 +179,9 @@ async def send_to_user(
                 log.exception(
                     "apns dead-token cleanup fail user=%s count=%d", user_id, len(gone),
                 )
+        # 成功路径也记一笔(2026-12-04 TestFlight 排查实证:成功静默导致
+        # 「发了没收到」无法区分「没发」「发了设备没展示」;失败已有 warning)
+        log.info("apns fanout user=%s kind=%s sent=%d/%d", user_id, kind, sent, len(tokens))
         return sent
     except Exception:
         log.exception("push_apns send_to_user fail user=%s kind=%s", user_id, kind)
