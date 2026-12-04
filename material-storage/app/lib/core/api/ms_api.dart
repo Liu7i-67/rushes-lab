@@ -22,6 +22,7 @@ import 'assets_ops_api.dart';
 import 'audit_api.dart';
 import 'auth_api.dart';
 import 'baidu_api.dart';
+import 'devices_api.dart';
 import 'directory_api.dart';
 import 'folders_api.dart';
 import 'folders_ops_api.dart';
@@ -231,6 +232,7 @@ class MsApi {
   late final tokens = TokensApi(this); // MCP PAT 自助三端点(2026-11-19)
   late final prefs = PrefsApi(this); // 用户偏好读写(2026-11-19)
   late final subscriptions = SubscriptionsApi(this); // 项目订阅 CRUD(2026-12-03)
+  late final devices = DevicesApi(this); // 推送设备 token 注册/注销(2026-12-04)
 
   InterceptorsWrapper _logInterceptor({
     bool withQuery = true,

@@ -281,6 +281,32 @@ class Settings(BaseSettings):
         """
         return bool(self.aliyun_sms_ak and self.aliyun_sms_sk and self.aliyun_sms_sign_name)
 
+    # ─── iOS APNs 系统推送(2026-12-04;token-based .p8 直连)────────────────────
+    # 四项凭证齐备才启用;未配置 = 全链路 no-op(send_to_user 直接返回 0,
+    # 不构造 client,零报错语义对齐 smtp_enabled / aliyun_sms_enabled)。
+    # 凭证不进仓库(D11 同款):.p8 私钥只进服务器 .env + 本地 scripts/env/
+    # apns.env(gitignored),以整文件内容的单行 base64 注入(APNS_KEY_P8_B64)。
+    apns_key_id: str | None = Field(None, description="APNs AuthKey 的 Key ID(Apple 后台)")
+    apns_team_id: str | None = Field(None, description="Apple Developer Team ID")
+    apns_bundle_id: str | None = Field(None, description="App Bundle ID(即 APNs topic)")
+    apns_key_p8_b64: str | None = Field(
+        None, description=".p8 私钥整文件内容的单行 base64(密钥只进 .env 不进 git)")
+    # dev 服务器/开发证书包 = true(api.development.push.apple.com);
+    # App Store / TestFlight 正式包 = false(api.push.apple.com)。
+    # sandbox 与 production 的 device token 不同,token 表混存无碍(env 开关隔离发送)
+    apns_use_sandbox: bool = Field(False, description="true = 连 APNs sandbox(dev 包)")
+
+    @property
+    def apns_enabled(self) -> bool:
+        """key_id + team_id + bundle_id + 私钥四项齐备才算启用(照 smtp_enabled 开关模式)。
+
+        未启用时推送链路全 no-op:send_to_user 直接返回 0,设备 token 照常
+        上报落库(先攒设备,凭证到位即生效,无须重装 App)。
+        """
+        return bool(
+            self.apns_key_id and self.apns_team_id and self.apns_bundle_id and self.apns_key_p8_b64
+        )
+
 
 # 单例(import 时 lazy 创建)
 _settings: Settings | None = None

@@ -24,6 +24,7 @@ from app.routers import (
     assets,
     auth,
     baidu_backup,
+    devices,
     directory,
     folders,
     groups,
@@ -207,6 +208,11 @@ def create_app() -> FastAPI:
     app.include_router(
         subscriptions.router, prefix="/api/v1/subscriptions", tags=["subscriptions"],
         dependencies=gate,
+    )
+    # 推送设备 token(2026-12-04 iOS APNs;鉴权 get_current_user,PAT 可直调 →
+    # 照惯例挂并发闸,避免出现「不过并发闸的 PAT 通道」)
+    app.include_router(
+        devices.router, prefix="/api/v1/devices", tags=["devices"], dependencies=gate,
     )
     # 客户端使用统计(2026-10-27 usage-analytics;只读聚合,守门已放宽为
     # require_usage_stats_viewer:is_org_admin ∨ (stats_viewer ∧ usage_stats_viewer),

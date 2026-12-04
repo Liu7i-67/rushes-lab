@@ -2,6 +2,7 @@
 
 职责:
 - `create_notification` — 单条通知落库(notifications 表,#148 已建)+ 可选 SMTP 邮件
+  + iOS APNs 系统推送扇出(2026-12-04,push_apns;与 email 独立,均 best-effort)
 - 业务写入口(由 routers/approvals.py / routers/folders.py / routers/share.py 的
   BackgroundTask 直接调用;#154 删除 approvals_notify.py / invite_notify.py 不影响本模块):
   - notify_approval_pending — 申请提交 → 给 target admin 写"待审"通知
@@ -26,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.tables import ApprovalRequest, Folder, Notification, Project, User
+from app.services import push_apns
 from app.services.audit import AuditService
 from app.services.permissions import PermissionsService
 from app.services.target_resolve import resolve_target_name_and_project
@@ -70,6 +72,15 @@ async def create_notification(
     except Exception:
         log.exception("create_notification commit fail user=%s kind=%s", user_id, kind)
         return
+
+    # iOS APNs 系统推送(2026-12-04):app 渠道增强,与 email 无关,不受
+    # send_email=False 影响;best-effort,失败不影响落库
+    try:
+        await push_apns.send_to_user(
+            db, user_id=user_id, kind=kind, title=title, body=body, link=link,
+        )
+    except Exception:
+        log.exception("push_apns fanout fail user=%s kind=%s", user_id, kind)
 
     if not send_email:
         return

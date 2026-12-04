@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- feat/app-push-notification:APNs 推送能力。development 于本地/真机调试
+	     生效;App Store / TestFlight 分发由 Apple 自动以 production 重签
+	     (aps-environment 标准做法),无需按渠道维护两份 entitlements。 -->
+	<key>aps-environment</key>
+	<string>development</string>
+</dict>
+</plist>

@@ -1,0 +1,181 @@
+/// PushBridge — iOS APNs 系统推送桥(feat/app-push-notification)。
+///
+/// 原生侧(ios/Runner/AppDelegate.swift + PushBridge.swift,通道 `ms_app/push`)
+/// 转发两类事件,本桥按登录态消费:
+/// - `apnsToken` {token}:device token(hex 小写)——**已登录才上报**
+///   POST /api/v1/devices/push-token(DevicesApi);未登录挂 pending,登录态
+///   出现([syncSession])即补报;上报失败静默留 pending,下次登录态变化重试。
+///   登出 → DELETE 已上报 token(best-effort,404 反探测按目标达成容忍);
+///   pending token **不清**(留给下次登录上报,防 app 启动早于登录拿 token
+///   后被登出链路误清、重启前再无 token 事件导致漏报)。
+/// - `notificationTap` {action,title,body}:点击通知跳 /notifications——经
+///   [onNotificationTap] 注入回调(测试断言用),null 走默认实现:已登录才跳
+///   (未登录不排队,登录后自然停留;「不做复杂排队」口径),已在通知页不
+///   重复压栈,navigator 未就绪(极早期)丢弃。冷启动 tap 的 invoke 早于
+///   Dart handler 挂载会被静默丢,native 落 pendingTap、attach() 挂好 handler
+///   后经 `popPendingTap` 拉取(拉取即清,单会话至多消费一次)。
+///
+/// 权限补请:iOS 传输链路的 `Notifier.I.ensurePermission()` 只在首次建传输
+/// 任务时请求——推送用户可能从不建任务,登录态出现时补调一次(幂等,修复
+/// 「iOS 前台也不弹」的权限缺口);Android 权限时机保持现状不变(本桥非
+/// Android 生效,天然不触达)。
+///
+/// 降级哲学(与 Notifier/AppLog 同款):任何一步失败都只记日志,不影响业务流;
+/// 非 iOS(含 web)全部 no-op。
+library;
+
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+import 'package:flutter/services.dart' show MethodCall, MethodChannel;
+import 'package:flutter/widgets.dart' show ModalRoute;
+
+import '../core/session.dart' show session;
+import 'app_log.dart';
+import 'notifier.dart' show Notifier;
+
+/// 通知中心路由(app.dart onGenerateRoute 既有 case 字面量;项目路由为
+/// 命名路由 + 字面量风格,无集中常量,此处独立对齐)。
+const kNotificationsRoute = '/notifications';
+
+class PushBridge {
+  static final PushBridge I = PushBridge._();
+
+  PushBridge._();
+
+  static const _ch = MethodChannel('ms_app/push');
+
+  /// 测试注入口:注入平台判定(dart:io Platform 管不到桌面宿主,Windows 上
+  /// 跑测试须注 true/false);null=真实 Platform.isIOS。仿 IosBgTask。
+  @visibleForTesting
+  static bool Function()? platformOverride;
+
+  /// 仅 iOS 生效;web 无 dart:io,靠 kIsWeb 先短路。
+  static bool get supported =>
+      !kIsWeb && (platformOverride?.call() ?? Platform.isIOS);
+
+  var _attached = false;
+
+  /// 已拿到未上报的 device token(上报成功转入 [_reportedToken];失败留存,
+  /// 登录态变化重试)。
+  String? _pendingToken;
+
+  /// 已成功上报的 token(登出 DELETE 用;上报成功后与 pending 同步推进)。
+  String? _reportedToken;
+
+  /// 上报去重闸(防 token 事件与登录态事件并发双发)。
+  bool _reporting = false;
+
+  /// 通知点击跳转回调(外部注入点;测试注入收集断言)。null = 默认实现
+  /// (已登录 → pushNamed [kNotificationsRoute])。
+  void Function()? onNotificationTap;
+
+  /// main 挂接一次:注册 handler + 拉取冷启动 pending tap(非 iOS no-op)。
+  /// 幂等;必须在 runApp 前调(Dart handler 越早挂越好,native tap invoke
+  /// 与 popPendingTap 拉取都依赖它)。
+  void attach() {
+    if (!supported || _attached) return;
+    _attached = true;
+    _ch.setMethodCallHandler(_handle);
+    _popPendingTap();
+  }
+
+  /// Session 门控(main 接线:`session.addListener(pushBridge.syncSession)`,
+  /// 仿 unreadPoller.syncGate):登录态出现 → iOS 通知权限补请一次 + 补报
+  /// pending token;登出 → DELETE 已上报 token。非 iOS no-op,全部 best-effort。
+  void syncSession() {
+    if (!supported) return;
+    if (session.me != null) {
+      // 登录(含 cookie 恢复):iOS 通知权限此前只归传输链路首建任务请求,
+      // 推送用户可能从不建任务 → 登录后补请一次(幂等,系统侧「未决才弹」)。
+      Notifier.I.ensurePermission().ignore();
+      _reportToken();
+    } else {
+      _deleteReportedToken();
+    }
+  }
+
+  Future<dynamic> _handle(MethodCall call) async {
+    switch (call.method) {
+      case 'apnsToken':
+        final token = (call.arguments as Map?)?['token'] as String?;
+        if (token != null && token.isNotEmpty) {
+          _pendingToken = token;
+          _reportToken();
+        }
+      case 'notificationTap':
+        _handleTap();
+    }
+    return null;
+  }
+
+  /// 冷启动拉取:native pendingTap(attach 后 handler 已挂,拉取即清)。
+  /// 通道未就绪(MissingPluginException)等失败只记日志,缓存留在 native
+  /// 不再重试(极早期 tap 按「不做复杂排队」丢弃)。
+  Future<void> _popPendingTap() async {
+    try {
+      final pending = await _ch.invokeMethod<dynamic>('popPendingTap');
+      if (pending != null) _handleTap();
+    } catch (e) {
+      AppLog.error('push_bridge', 'popPendingTap 拉取失败(忽略)', e);
+    }
+  }
+
+  /// tap 入口:注入回调优先,否则默认跳转。
+  void _handleTap() {
+    final cb = onNotificationTap;
+    if (cb != null) {
+      cb();
+    } else {
+      _navigateToNotifications();
+    }
+  }
+
+  /// 默认跳转:已登录才跳(未登录不排队);已在本页不重复压栈;navigator
+  /// 未就绪(极早期冷启动 tap)丢弃——「不做复杂排队」口径。
+  void _navigateToNotifications() {
+    if (session.me == null) return;
+    final nav = session.navigatorKey.currentState;
+    if (nav == null) return;
+    if (ModalRoute.of(nav.context)?.settings.name == kNotificationsRoute) {
+      return;
+    }
+    nav.pushNamed(kNotificationsRoute);
+  }
+
+  /// 上报 pending token(仅已登录;失败留 pending 等下次登录态变化)。
+  Future<void> _reportToken() async {
+    final token = _pendingToken;
+    final api = session.api;
+    if (token == null || api == null || session.me == null || _reporting) {
+      return;
+    }
+    _reporting = true;
+    try {
+      await api.devices.registerPushToken(platform: 'ios', token: token);
+      // 上报期间无更新的 token 才清 pending(有更新则新值仍在,下次重试)
+      if (_pendingToken == token) _pendingToken = null;
+      _reportedToken = token;
+      AppLog.info('push_bridge', 'APNs token 已上报(${token.length} 字符)');
+    } catch (e) {
+      AppLog.error('push_bridge', 'APNs token 上报失败(留 pending,登录态变化重试)', e);
+    } finally {
+      _reporting = false;
+    }
+  }
+
+  /// 登出注销已上报 token(best-effort):api 未就绪/未上报过直接跳过;
+  /// 失败只记日志(下次登出事件重试;pending token 有意不清,见类注释)。
+  Future<void> _deleteReportedToken() async {
+    final token = _reportedToken;
+    if (token == null) return;
+    final api = session.api;
+    if (api == null) return;
+    try {
+      await api.devices.deletePushToken(platform: 'ios', token: token);
+      _reportedToken = null;
+    } catch (e) {
+      AppLog.error('push_bridge', 'APNs token 注销失败(best-effort,下次登出重试)', e);
+    }
+  }
+}

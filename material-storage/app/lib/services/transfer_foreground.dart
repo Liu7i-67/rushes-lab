@@ -28,6 +28,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
 import 'app_log.dart';
+import 'message_foreground.dart' show MessageForeground, SlotOwner;
 
 /// 服务通知 serviceId(flutter_foreground_task startService 用)。
 @visibleForTesting
@@ -117,14 +118,26 @@ void _transferForegroundCallback() {
 
 /// 前台服务管理单例:main 挂 [init] 一次;传输队列经 [sync] 上报活跃任务数,
 /// 启停联动全部在此(单测注入 [ForegroundDelegate] 断言状态机)。
+/// feat/app-push-notification 起 [sync] 兼任**单槽仲裁执行方**:登录态下
+/// 消息服务占槽常驻(MessageForeground 承载槽主共享状态),传输会话不启停
+/// 服务、仅切换通知文案;登出态走原有 start/update/stop 路径,行为与既有
+/// 完全一致(仅增槽主记账两处)。
 class TransferForeground {
   static final TransferForeground I = TransferForeground._();
 
-  TransferForeground._() : _isAndroid = Platform.isAndroid;
+  TransferForeground._()
+      : _isAndroid = Platform.isAndroid,
+        _messageSlot = MessageForeground.I;
 
-  /// 测试构造:注入启停委托与平台分支(isAndroid=false 复刻 iOS 跳过路径)。
+  /// 测试构造:注入启停委托与平台分支(isAndroid=false 复刻 iOS 跳过路径);
+  /// [messageSlot] 注入槽位共享状态(缺省绑全局 MessageForeground.I,
+  /// 登出态默认值下原路径行为不变)。
   @visibleForTesting
-  TransferForeground.test({ForegroundDelegate? delegate, bool isAndroid = true}) {
+  TransferForeground.test({
+    ForegroundDelegate? delegate,
+    bool isAndroid = true,
+    MessageForeground? messageSlot,
+  }) : _messageSlot = messageSlot ?? MessageForeground.I {
     _delegate = delegate;
     _isAndroid = isAndroid;
     _initialized = true;
@@ -135,6 +148,9 @@ class TransferForeground {
   var _initialized = false;
   var _running = false;
   var _lastActive = 0;
+
+  /// 槽位共享状态(登录态仲裁判据与槽主流转记账,见 MessageForeground)。
+  final MessageForeground _messageSlot;
 
   /// main 挂接一次:通信端口须在 runApp 前初始化(插件要求)+ 服务参数装配。
   /// 任何失败静默降级为无保活(传输照常尽力而为);非 Android 全跳过。
@@ -171,8 +187,11 @@ class TransferForeground {
   }
 
   /// 队列状态机变化点上报活跃任务数(queued+running):
-  /// - >0 且未运行 → 启动;>0 且运行中且 N 变化 → 刷文案;
-  /// - ==0 → 必停(全终态不留常驻);
+  /// - **登录态(单槽仲裁)**:[_syncArbitrated]——消息服务占槽常驻,传输
+  ///   会话零启停、仅通知文案切换;
+  /// - **登出态(原有路径,行为零变化;仅增槽主记账两处,纯状态写入无控制
+  ///   流)**:>0 且未运行 → 启动;>0 且运行中且 N 变化 → 刷文案;
+  ///   ==0 → 必停(全终态不留常驻);
   /// - 仅 Android;单步失败只记日志:启失败保持未运行(下一变化点重试,覆盖
   ///   系统限时后被拒启的边界),刷文案失败不改运行态(服务大概率仍在),
   ///   停无论成败按未运行处理(停止意图已表达,防反复 stop)。队列不受影响,
@@ -181,12 +200,22 @@ class TransferForeground {
     if (!_isAndroid || !_initialized) return;
     final delegate = _delegate;
     if (delegate == null) return;
+    // feat/app-push-notification 单槽仲裁:登录态下消息服务占槽常驻(见
+    // MessageForeground 类注释),传输会话不启停服务、仅切换通知文案;登出
+    // 态走下方原有路径(行为与既有完全一致)。
+    if (_messageSlot.loggedIn) {
+      await _syncArbitrated(_messageSlot, delegate, activeCount);
+      return;
+    }
     if (activeCount > 0) {
       if (!_running) {
         try {
           await delegate.start(activeCount);
           _running = true;
           _lastActive = activeCount;
+          // 槽主记账(纯状态写入):登录与传输启停竞态窗口下,消息侧
+          // sync(true) 据此判「传输已占槽,不争抢」
+          _messageSlot.noteTransferOwned(true);
           AppLog.info('foreground', '前台服务已启动(active=$activeCount)');
         } catch (e) {
           AppLog.error('foreground', '前台服务启动失败(降级,队列照常)', e);
@@ -208,6 +237,66 @@ class TransferForeground {
       }
       _running = false;
       _lastActive = 0;
+      _messageSlot.noteTransferOwned(false); // 槽已空(消息侧可接管)
+    }
+  }
+
+  /// 登录态仲裁分支(单槽:消息服务常驻占槽,传输会话零启停仅切文案):
+  /// - 入队(>0):槽主是 message → updateService 切传输文案(槽主记
+  ///   transfer);槽主已是 transfer → 计数变化才刷(防通知抖动,同登出态);
+  ///   槽空闲(消息服务启动失败残留等罕见态)→ 照原路径 start 兜底;
+  /// - 全终态(0):槽主是 transfer → 文案切回消息(resumeAsMessage,槽主记
+  ///   回 message,**不 stopService**——服务实例继续承载消息常驻);槽主非
+  ///   transfer → 无事;
+  /// - 单步失败只记日志不外抛:update/resume 失败不改槽主(服务大概率仍在,
+  ///   下个变化点重试,同登出态「文案刷新失败」口径)。
+  Future<void> _syncArbitrated(
+    MessageForeground slot,
+    ForegroundDelegate delegate,
+    int activeCount,
+  ) async {
+    if (activeCount > 0) {
+      switch (slot.owner) {
+        case SlotOwner.message:
+          // 消息让位:update 文案切传输(服务实例不动)
+          try {
+            await delegate.update(activeCount);
+            slot.yieldToTransfer();
+            _running = true;
+            _lastActive = activeCount;
+          } catch (e) {
+            AppLog.error('foreground', '传输接管消息槽失败(文案保持消息,下个变化点重试)', e);
+          }
+        case SlotOwner.transfer:
+          if (activeCount != _lastActive) {
+            try {
+              await delegate.update(activeCount);
+              _lastActive = activeCount;
+            } catch (e) {
+              AppLog.error('foreground', '前台服务文案刷新失败(通知保持旧计数)', e);
+            }
+          }
+        case SlotOwner.none:
+          // 槽空闲兜底(罕见:消息服务启动失败残留):照登出态 start 路径
+          try {
+            await delegate.start(activeCount);
+            slot.yieldToTransfer();
+            _running = true;
+            _lastActive = activeCount;
+            AppLog.info('foreground', '前台服务已启动(active=$activeCount,登录态槽空闲兜底)');
+          } catch (e) {
+            AppLog.error('foreground', '前台服务启动失败(降级,队列照常)', e);
+          }
+      }
+    } else if (slot.owner == SlotOwner.transfer) {
+      // 传输结束:文案切回消息、槽主记回 message(不 stopService)
+      try {
+        await slot.resumeAsMessage();
+        _running = false;
+        _lastActive = 0;
+      } catch (e) {
+        AppLog.error('foreground', '消息文案切回失败(槽主保持 transfer,下个变化点重试)', e);
+      }
     }
   }
 }
