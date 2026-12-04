@@ -9,7 +9,7 @@ D9 / D14;§8 测试功能点后端 7「去重」、8「扇出」、9「wecom_web
 - Redis 用 tests/helpers/fake_redis.FakeRedis(可手拨时钟驱动 60s 窗口);
 - FGA 检查 monkeypatch ``subscription_notify._get_permissions`` 注入 stub
   (不真连 OpenFGA;can_view / 系统 admin 由用例控制);
-- 企微 ``httpx.AsyncClient`` monkeypatch(断言 URL + payload + 首行文案,不真发);
+- 企微 ``httpx.AsyncClient`` monkeypatch(断言 URL + payload + 首行文案 + 重试调用次数,不真发);
 - SMTP ``notifications._maybe_send_email`` monkeypatch 记录调用
   (断言 upload_alert 不带邮件,D7)。
 """
@@ -20,6 +20,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import func, select
 
@@ -36,6 +37,7 @@ from app.db.tables import (
 )
 from app.services.notifications import KIND_UPLOAD_ALERT, _web_url
 from app.services.subscription_notify import DEDUP_WINDOW_SECONDS, run_upload_alert_bg
+from app.services.wecom_webhook import send_wecom_text
 from app.settings import get_settings
 from tests.helpers.fake_redis import FakeClock, FakeRedis
 
@@ -91,8 +93,13 @@ class _FakeResp:
 
 def _install_fake_httpx(
     monkeypatch, *, resp: _FakeResp | Any = None, exc: Exception | None = None,
+    results: list[Any] | None = None,
 ):
-    """monkeypatch httpx.AsyncClient → 记录 (url, json) 调用的替身。"""
+    """monkeypatch httpx.AsyncClient → 记录每次 post 尝试(含抛异常的)。
+
+    三选一:resp 每次返回该响应 / exc 每次抛该异常 / results 按调用次序给
+    响应或异常实例(超出后重复末项);每次尝试都记入 calls 以断言重试次数。
+    """
     import app.services.wecom_webhook as ww
 
     calls: list[dict] = []
@@ -109,10 +116,16 @@ def _install_fake_httpx(
             return False
 
         async def post(self, url, json=None):
-            if exc is not None:
-                raise exc
             calls.append({"url": url, "json": json})
-            return resp or _FakeResp()
+            if results is not None:
+                outcome: Any = results[min(len(calls) - 1, len(results) - 1)]
+            elif exc is not None:
+                outcome = exc
+            else:
+                outcome = resp or _FakeResp()
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
 
     monkeypatch.setattr(ww.httpx, "AsyncClient", _Client)
     return calls, inits
@@ -422,31 +435,23 @@ async def test_long_project_name_truncated(monkeypatch):
         await _cleanup_fixture(fx)
 
 
-# ─── §8 测试 9:wecom_webhook 服务单元(errcode / 异常 → False 不抛)───────────
+# ─── §8 测试 9:wecom_webhook 服务单元(errcode / 异常 / 瞬时网络异常重试)───────
 async def test_send_wecom_text_errcode_zero(monkeypatch):
-    from app.services.wecom_webhook import send_wecom_text
-
     calls, _ = _install_fake_httpx(monkeypatch)
     assert await send_wecom_text(GOOD_WEBHOOK, "hello") is True
+    assert len(calls) == 1  # 成功不重试
     assert calls[0]["json"] == {"msgtype": "text", "text": {"content": "hello"}}
 
 
-async def test_send_wecom_text_errcode_nonzero(monkeypatch):
-    from app.services.wecom_webhook import send_wecom_text
-
-    _install_fake_httpx(monkeypatch, resp=_FakeResp(payload={"errcode": 93000}))
+async def test_send_wecom_text_errcode_nonzero_no_retry(monkeypatch):
+    """①errcode≠0 属业务性失败,不重试:重发无意义,mock 只被调 1 次。"""
+    calls, _ = _install_fake_httpx(monkeypatch, resp=_FakeResp(payload={"errcode": 93000}))
     assert await send_wecom_text(GOOD_WEBHOOK, "hello") is False
+    assert len(calls) == 1
 
 
-async def test_send_wecom_text_http_error_status(monkeypatch):
-    from app.services.wecom_webhook import send_wecom_text
-
-    _install_fake_httpx(monkeypatch, resp=_FakeResp(status_code=500, payload={}))
-    assert await send_wecom_text(GOOD_WEBHOOK, "hello") is False
-
-
-async def test_send_wecom_text_non_json(monkeypatch):
-    from app.services.wecom_webhook import send_wecom_text
+async def test_send_wecom_text_business_fail_no_retry(monkeypatch):
+    """HTTP 非 200 / 非 JSON 响应均属业务性失败:不重试,各仅 1 次调用。"""
 
     class _BadResp:
         status_code = 200
@@ -455,16 +460,35 @@ async def test_send_wecom_text_non_json(monkeypatch):
         def json(self):
             raise ValueError("not json")
 
-    _install_fake_httpx(monkeypatch, resp=_BadResp())
+    for fake_resp in (_FakeResp(status_code=500, payload={}), _BadResp()):
+        calls, _ = _install_fake_httpx(monkeypatch, resp=fake_resp)
+        assert await send_wecom_text(GOOD_WEBHOOK, "hello") is False
+        assert len(calls) == 1
+
+
+async def test_send_wecom_text_transient_retry_then_success(monkeypatch):
+    """②瞬时网络异常重试一次:第一次 ConnectTimeout、第二次成功 → True,共调 2 次。"""
+    calls, _ = _install_fake_httpx(
+        monkeypatch, results=[httpx.ConnectTimeout("transient"), _FakeResp()],
+    )
+    assert await send_wecom_text(GOOD_WEBHOOK, "hello") is True
+    assert len(calls) == 2
+
+
+async def test_send_wecom_text_transient_twice_fail(monkeypatch):
+    """③两次瞬时网络异常 → False 且共调用 2 次;绝不 raise(F11)。"""
+    calls, _ = _install_fake_httpx(
+        monkeypatch, results=[httpx.ReadTimeout("t1"), httpx.ConnectError("t2")],
+    )
     assert await send_wecom_text(GOOD_WEBHOOK, "hello") is False
+    assert len(calls) == 2
 
 
-async def test_send_wecom_text_network_exception(monkeypatch):
-    from app.services.wecom_webhook import send_wecom_text
-
-    _install_fake_httpx(monkeypatch, exc=TimeoutError("connect timeout"))
-    # 任何异常 → False 且绝不 raise(F11)
+async def test_send_wecom_text_non_transient_exception_no_retry(monkeypatch):
+    """重试白名单外异常(裸 TimeoutError 等)→ False,仅 1 次调用,不抛。"""
+    calls, _ = _install_fake_httpx(monkeypatch, exc=TimeoutError("boom"))
     assert await send_wecom_text(GOOD_WEBHOOK, "hello") is False
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("redis_flag", [True, False])
