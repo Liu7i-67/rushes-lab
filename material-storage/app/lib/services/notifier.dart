@@ -35,8 +35,9 @@
 library;
 
 import 'dart:async';
+import 'dart:io' show Platform;
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter/material.dart'
     show
         AlertDialog,
@@ -240,7 +241,16 @@ class Notifier {
         ),
       );
       final ok = await _plugin.initialize(settings: settings);
-      if (ok != true) throw StateError('本地通知初始化未就绪');
+      // iOS 在 requestAlert/Badge/SoundPermission 全 false 时,插件原生
+      // requestPermissionsImpl 恒返回 false(@NO),不代表插件未就绪(见
+      // flutter_local_notifications 22.3.2 FlutterLocalNotificationsPlugin.m
+      // 554-558;权限已下沉自有桥 PushBridge.requestAuth,此处 false 是
+      // 「延迟授权」的正常形态——2026-12-04 hardening:此前 iOS 恒判失败,
+      // _batcher 恒 null,传输完成本地通知在 iOS 全废)。
+      final isIosDeferredAuth = !kIsWeb && Platform.isIOS && ok == false;
+      if (ok != true && !isIosDeferredAuth) {
+        throw StateError('本地通知初始化未就绪');
+      }
       await _plugin
           .resolvePlatformSpecificImplementation<
             AndroidFlutterLocalNotificationsPlugin
@@ -487,6 +497,12 @@ const kNotifierAndroidAppPackage = 'com.taoxiplan.huanhuashijie';
 /// 同款:url_launcher 走 ACTION_VIEW+package: data,系统设置对该意图即应用详情
 /// 页;启动失败/异常回退 photo_manager 的 openSetting,同为应用设置页且 iOS 可用)。
 Future<void> openNotificationSettings() async {
+  // iOS 直接走应用设置页(2026-12-04 hardening 清理):iOS 无 package:
+  // 意图,先试 Android scheme 只会留一条无意义失败日志。
+  if (!kIsWeb && Platform.isIOS) {
+    await PhotoManager.openSetting();
+    return;
+  }
   try {
     final launched = await launchUrl(
       Uri.parse('package:$kNotifierAndroidAppPackage'),

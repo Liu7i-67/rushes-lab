@@ -61,12 +61,20 @@ import UserNotifications
   /// /notifications,已登录才跳),再调 super——FlutterAppDelegate 转发给
   /// flutter_local_notifications 自带 delegate(Dart onDidReceiveNotificationResponse
   /// 照常触发),既有本地通知点击链路零变化。
+  /// 远程推送分支(2026-12-04 hardening):插件 delegate 对非本地通知直接
+  /// return 且不调 completionHandler(见 FlutterLocalNotificationsPlugin.m
+  /// didReceive 实现),与 willPresent 同构处理——对 UNPushNotificationTrigger
+  /// 直接完成回调并 return,避免系统对未完成的 completionHandler 告警。
   override func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
     PushBridge.shared.sendNotificationTap(response)
+    if response.notification.request.trigger is UNPushNotificationTrigger {
+      completionHandler()
+      return
+    }
     super.userNotificationCenter(
       center, didReceive: response, withCompletionHandler: completionHandler)
   }

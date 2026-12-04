@@ -8,6 +8,9 @@
 ///   登出 → DELETE 已上报 token(best-effort,404 反探测按目标达成容忍);
 ///   pending token **不清**(留给下次登录上报,防 app 启动早于登录拿 token
 ///   后被登出链路误清、重启前再无 token 事件导致漏报)。
+///   冷启动竞态兜底(2026-12-04 hardening):native 侧同步缓存 latestToken,
+///   [attach] 经 `getApnsToken` 拉回——didRegisterForRemoteNotifications 早于
+///   channel/Dart 挂载时 apnsToken invoke 被静默丢,不拉取则本次启动永不上报。
 /// - `notificationTap` {action,title,body}:点击通知跳 /notifications——经
 ///   [onNotificationTap] 注入回调(测试断言用),null 走默认实现:已登录才跳
 ///   (未登录不排队,登录后自然停留;「不做复杂排队」口径),已在通知页不
@@ -57,6 +60,14 @@ class PushBridge {
 
   var _attached = false;
 
+  /// 权限请求防重闸(2026-12-04 hardening):syncSession 在每次 session
+  /// notifyListeners 都触发,apnsToken 回调亦有补请——requestAuth 系统侧
+  /// 虽幂等(未决才弹),但每次都走一遍 IPC + 系统调用无意义。成功落盘
+  /// 结果(granted=true/false 均为有效结论)置 [_authRequested];失败不置
+  /// (允许下次登录态事件重试)。[_authInFlight] 挡在途并发。
+  bool _authRequested = false;
+  bool _authInFlight = false;
+
   /// 已拿到未上报的 device token(上报成功转入 [_reportedToken];失败留存,
   /// 登录态变化重试)。
   String? _pendingToken;
@@ -71,14 +82,28 @@ class PushBridge {
   /// (已登录 → pushNamed [kNotificationsRoute])。
   void Function()? onNotificationTap;
 
-  /// main 挂接一次:注册 handler + 拉取冷启动 pending tap(非 iOS no-op)。
-  /// 幂等;必须在 runApp 前调(Dart handler 越早挂越好,native tap invoke
-  /// 与 popPendingTap 拉取都依赖它)。
+  /// main 挂接一次:注册 handler + 拉取冷启动 pending tap / 缓存 token
+  /// (非 iOS no-op)。幂等;必须在 runApp 前调(Dart handler 越早挂越好,
+  /// native tap invoke 与 popPendingTap/getApnsToken 拉取都依赖它)。
   void attach() {
     if (!supported || _attached) return;
     _attached = true;
     _ch.setMethodCallHandler(_handle);
     _popPendingTap();
+    _pullCachedToken();
+  }
+
+  /// 测试复位:单例字段回初值并摘 handler(不污染测试间状态)。
+  @visibleForTesting
+  void resetForTest() {
+    _attached = false;
+    _pendingToken = null;
+    _reportedToken = null;
+    _reporting = false;
+    _authRequested = false;
+    _authInFlight = false;
+    onNotificationTap = null;
+    _ch.setMethodCallHandler(null);
   }
 
   /// Session 门控(main 接线:`session.addListener(pushBridge.syncSession)`,
@@ -130,6 +155,25 @@ class PushBridge {
     }
   }
 
+  /// 冷启动拉取:native 缓存的 latestToken(2026-12-04 hardening——
+  /// didRegisterForRemoteNotifications 早于 Dart attach/channel 挂载时,
+  /// apnsToken invoke 被静默丢,本次启动永不上报;native 先行缓存,此处
+  /// 只读拉回)。非空转 pending 走既有链路:已登录立即补权限+上报,未登录
+  /// 留存待 syncSession 补报。getApnsToken 只读不清,重复拉取安全。
+  Future<void> _pullCachedToken() async {
+    try {
+      final token = await _ch.invokeMethod<String>('getApnsToken');
+      if (token == null || token.isEmpty) return;
+      _pendingToken = token;
+      if (session.me != null) {
+        _ensurePermissionNative().ignore();
+      }
+      _reportToken();
+    } catch (e) {
+      AppLog.error('push_bridge', 'getApnsToken 拉取失败(忽略)', e);
+    }
+  }
+
   /// tap 入口:注入回调优先,否则默认跳转。
   void _handleTap() {
     final cb = onNotificationTap;
@@ -158,12 +202,20 @@ class PushBridge {
   /// UNUserNotificationCenter.requestAuthorization——与插件解耦,notDetermined
   /// 必弹;已 determined 幂等返回当前状态不重复弹。结果落 AppLog(「发了没
   /// 收到」要能区分权限层:未授予时系统直接丢弃 alert 推送)。失败只记日志。
+  /// 会话级防重(2026-12-04 hardening,见 _authRequested 注):成功落盘结论
+  /// (granted=true/false 均算)后本会话不再重复请求;失败不置闸,下次登录
+  /// 态事件可重试。
   Future<void> _ensurePermissionNative() async {
+    if (_authRequested || _authInFlight) return;
+    _authInFlight = true;
     try {
       final granted = await _ch.invokeMethod<bool>('requestAuth');
       AppLog.info('push_bridge', '通知授权结果 granted=$granted');
+      _authRequested = true;
     } catch (e) {
       AppLog.error('push_bridge', '通知授权请求失败', e);
+    } finally {
+      _authInFlight = false;
     }
   }
 

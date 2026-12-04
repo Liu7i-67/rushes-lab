@@ -20,6 +20,11 @@ final class PushBridge {
   /// 冷启动点击缓存:tap invoke 早于 Dart handler 挂载时保留,待 popPendingTap 拉取。
   private static var pendingTap: [String: Any]?
 
+  /// 冷启动 token 缓存:didRegisterForRemoteNotifications 早于 Dart attach
+  /// (channel == nil / Dart handler 未挂)时 token invoke 被静默丢——缓存后
+  /// Dart attach 经 getApnsToken 拉取(只读不清,重复拉取安全)。
+  private static var latestToken: String?
+
   private init() {}
 
   /// AppDelegate.didInitializeImplicitFlutterEngine 内注册(applicationRegistrar.messenger())。
@@ -33,6 +38,10 @@ final class PushBridge {
         let pending = Self.pendingTap
         Self.pendingTap = nil
         result(pending)
+      case "getApnsToken":
+        // 冷启动兜底读口:latestToken 只读不清(重复拉取安全;登出重登后
+        // Dart 亦可再拉一次兜底)。nil=系统尚未回调 token,拉空即无操作。
+        result(Self.latestToken)
       case "requestAuth":
         // iOS 通知权限原生直调(2026-12-04 TestFlight 实证钉子):flutter_local_
         // notifications 的 requestPermissions 在真机上未能弹出系统弹窗(插件
@@ -45,7 +54,15 @@ final class PushBridge {
             NSLog("APNs auth request fail: \(error.localizedDescription)")
           }
           // FlutterResult 必须回主线程;granted=false(拒绝/失败)也回传落日志
-          DispatchQueue.main.async { result(granted) }
+          DispatchQueue.main.async {
+            if granted {
+              // 授权成功顺手补注册(幂等):防极端情况下首次
+              // registerForRemoteNotifications 失败(didFailToRegister 只记
+              // 日志无重试)后,授权事件即天然的再注册触发点。
+              UIApplication.shared.registerForRemoteNotifications()
+            }
+            result(granted)
+          }
         }
       default:
         result(FlutterMethodNotImplemented)
@@ -54,7 +71,10 @@ final class PushBridge {
   }
 
   /// device token 转发 Dart(已登录才上报 POST /devices/push-token,Dart 侧判)。
+  /// 先落 latestToken 再 invoke:invoke 早于 Dart attach 被静默丢时,缓存仍可
+  /// 经 getApnsToken 拉回。
   func sendApnsToken(_ token: String) {
+    Self.latestToken = token
     channel?.invokeMethod("apnsToken", arguments: ["token": token])
   }
 

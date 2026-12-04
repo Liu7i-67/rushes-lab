@@ -14,6 +14,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from aioapns import PushType
 from aioapns.common import NotificationResult
 
 import app.services.notifications as ns
@@ -138,7 +139,11 @@ async def test_payload_structure_with_link(monkeypatch: pytest.MonkeyPatch) -> N
     )
     assert sent == 1
     assert len(client.requests) == 1
-    msg = client.requests[0].message  # type: ignore[attr-defined]
+    req = client.requests[0]
+    # push_type 显式 alert(2026-12-04 hardening):缺省不发 apns-push-type
+    # header,Apple iOS 13+ 规范可能延迟/丢弃
+    assert req.push_type == PushType.ALERT  # type: ignore[attr-defined]
+    msg = req.message  # type: ignore[attr-defined]
     assert msg["aps"]["alert"] == {"title": "有新素材", "body": "患者原片已上传"}
     assert msg["aps"]["sound"] == "default"
     assert msg["aps"]["thread-id"] == "upload_alert"

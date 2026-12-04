@@ -89,6 +89,9 @@ def _build_request(
 
     badge 不设(通知中心红点由应用内未读数自行管理);body 截断到
     300 字符防超 payload;thread-id = kind 让同业务通知在通知中心折叠。
+    push_type 显式 alert(2026-12-04 hardening):aioapns 4.0 缺省不发
+    ``apns-push-type`` HTTP/2 header,Apple iOS 13+ 规范要求按内容传
+    alert,缺省可能被系统延迟或丢弃。
     """
     message: dict[str, Any] = {
         "aps": {
@@ -100,9 +103,13 @@ def _build_request(
     }
     if link:
         message["link"] = link
-    from aioapns import NotificationRequest  # 懒 import,钉子见 _get_apns_client
+    from aioapns import NotificationRequest, PushType  # 懒 import,钉子见 _get_apns_client
 
-    return NotificationRequest(device_token=token, message=message)
+    return NotificationRequest(
+        device_token=token,
+        message=message,
+        push_type=PushType.ALERT,
+    )
 
 
 def _is_unregistered(result: Any) -> bool:

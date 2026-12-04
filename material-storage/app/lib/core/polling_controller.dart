@@ -10,6 +10,7 @@ library;
 import 'dart:async';
 import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/widgets.dart';
 
 import 'api/ms_api.dart';
@@ -124,7 +125,7 @@ abstract class PollingController extends ChangeNotifier
 class UnreadPoller extends PollingController {
   /// [sessionOverride] 仅供测试注入隔离实例;生产恒绑全局 [session]。
   UnreadPoller({Session? sessionOverride, this.api, this.uploadAlertSink})
-      : _session = sessionOverride ?? session;
+    : _session = sessionOverride ?? session;
 
   final Session _session;
 
@@ -209,6 +210,10 @@ class UnreadPoller extends PollingController {
 
   /// 未读上涨 → 拉最近 10 条筛「未读 upload_alert + 未记录过 + 晚于水位」
   /// 逐条弹横幅。扫描失败静默:badge 已更新,横幅错过本轮,下一拍上涨自愈。
+  /// iOS 生产路径([uploadAlertSink] 为 null 且非注入)跳过本地横幅:
+  /// upload_alert 前后台均由 APNs 远程推送承担(AppDelegate.willPresent 前台
+  /// 补 banner),再发本地通知 = 前台双份横幅(2026-12-04 hardening);id
+  /// 照常记录防重。Android/web 维持本地横幅现状;测试注入出口不受影响。
   Future<void> _scanUploadAlerts(MsApi api) async {
     try {
       final page = await api.notifications.list(limit: 10, silent: true);
@@ -219,8 +224,12 @@ class UnreadPoller extends PollingController {
         if (wm != null && !_isAfter(n.createdAt, wm)) {
           continue; // 水位前(会话开启前)的历史未读不补弹
         }
-        final sink = uploadAlertSink ?? Notifier.I.sendUploadAlert;
-        await sink(n.title, n.body ?? '');
+        final injectedSink = uploadAlertSink;
+        if (injectedSink != null) {
+          await injectedSink(n.title, n.body ?? '');
+        } else if (kIsWeb || !Platform.isIOS) {
+          await Notifier.I.sendUploadAlert(n.title, n.body ?? '');
+        }
       }
     } catch (_) {
       // 静默自愈(与未读数轮询同哲学):不进全局报错页
