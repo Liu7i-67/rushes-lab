@@ -15,12 +15,14 @@
 ///   Dart handler 挂载会被静默丢,native 落 pendingTap、attach() 挂好 handler
 ///   后经 `popPendingTap` 拉取(拉取即清,单会话至多消费一次)。
 ///
-/// 权限补请:iOS 传输链路的 `Notifier.I.ensurePermission()` 只在首次建传输
-/// 任务时请求——推送用户可能从不建任务,登录态出现时补调一次(幂等,修复
-/// 「iOS 前台也不弹」的权限缺口);Android 权限时机保持现状不变(本桥非
-/// Android 生效,天然不触达)。
+/// 权限补请(2026-12-04 原生直调):iOS 通知权限统一走自有桥 `requestAuth`
+/// (UNUserNotificationCenter.requestAuthorization)——flutter_local_notifications
+/// 的 requestPermissions 在真机上未能弹出系统弹窗(插件时序/初始化状态不可控,
+/// TestFlight 实证),下沉原生后 notDetermined 必弹、已决幂等。登录态出现与
+/// apnsToken 回调双触发点;被拒引导沿用「我的」页系统通知入口跳设置。
+/// Android 权限时机保持现状不变(本桥非 Android 生效,天然不触达)。
 ///
-/// 降级哲学(与 Notifier/AppLog 同款):任何一步失败都只记日志,不影响业务流;
+/// 降级哲学(与 AppLog 同款):任何一步失败都只记日志,不影响业务流;
 /// 非 iOS(含 web)全部 no-op。
 library;
 
@@ -32,7 +34,6 @@ import 'package:flutter/widgets.dart' show ModalRoute;
 
 import '../core/session.dart' show session;
 import 'app_log.dart';
-import 'notifier.dart' show Notifier;
 
 /// 通知中心路由(app.dart onGenerateRoute 既有 case 字面量;项目路由为
 /// 命名路由 + 字面量风格,无集中常量,此处独立对齐)。
@@ -87,8 +88,9 @@ class PushBridge {
     if (!supported) return;
     if (session.me != null) {
       // 登录(含 cookie 恢复):iOS 通知权限此前只归传输链路首建任务请求,
-      // 推送用户可能从不建任务 → 登录后补请一次(幂等,系统侧「未决才弹」)。
-      Notifier.I.ensurePermission().ignore();
+      // 推送用户可能从不建任务 → 登录后补请一次(幂等,系统侧「未决才弹」);
+      // 2026-12-04 起走自有桥原生直调(见 _ensurePermissionNative 钉子)。
+      _ensurePermissionNative().ignore();
       _reportToken();
     } else {
       _deleteReportedToken();
@@ -105,9 +107,9 @@ class PushBridge {
           // 追赶兜底(2026-12-04 TestFlight 实证钉子):cookie 恢复链若与
           // Notifier.init 赛跑失败,syncSession 的权限补请已静默丢失(设置→
           // 通知无入口=系统从未收到请求);token 回调必然晚于启动且已登录
-          // 才会走到上报,此处幂等补请一次(ensurePermission 有 asked 守卫)。
+          // 才会走到上报,此处幂等补请一次。
           if (session.me != null) {
-            Notifier.I.ensurePermission().ignore();
+            _ensurePermissionNative().ignore();
           }
         }
       case 'notificationTap':
@@ -148,6 +150,21 @@ class PushBridge {
       return;
     }
     nav.pushNamed(kNotificationsRoute);
+  }
+
+  /// iOS 通知权限原生直调(自有桥 `requestAuth`):flutter_local_notifications
+  /// 的 requestPermissions 在真机上未能弹出系统弹窗(插件时序/初始化状态不可
+  /// 控,TestFlight 实证设置→通知无入口=系统从未收到请求),下沉到自有桥的
+  /// UNUserNotificationCenter.requestAuthorization——与插件解耦,notDetermined
+  /// 必弹;已 determined 幂等返回当前状态不重复弹。结果落 AppLog(「发了没
+  /// 收到」要能区分权限层:未授予时系统直接丢弃 alert 推送)。失败只记日志。
+  Future<void> _ensurePermissionNative() async {
+    try {
+      final granted = await _ch.invokeMethod<bool>('requestAuth');
+      AppLog.info('push_bridge', '通知授权结果 granted=$granted');
+    } catch (e) {
+      AppLog.error('push_bridge', '通知授权请求失败', e);
+    }
   }
 
   /// 上报 pending token(仅已登录;失败留 pending 等下次登录态变化)。

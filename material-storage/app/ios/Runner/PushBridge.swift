@@ -33,6 +33,20 @@ final class PushBridge {
         let pending = Self.pendingTap
         Self.pendingTap = nil
         result(pending)
+      case "requestAuth":
+        // iOS 通知权限原生直调(2026-12-04 TestFlight 实证钉子):flutter_local_
+        // notifications 的 requestPermissions 在真机上未能弹出系统弹窗(插件
+        // 时序/初始化状态不可控),下沉自有桥 requestAuthorization——与插件
+        // 解耦,notDetermined 必弹;已 determined 幂等返回当前状态不重复弹。
+        UNUserNotificationCenter.current().requestAuthorization(
+          options: [.alert, .badge, .sound]
+        ) { granted, error in
+          if let error {
+            NSLog("APNs auth request fail: \(error.localizedDescription)")
+          }
+          // FlutterResult 必须回主线程;granted=false(拒绝/失败)也回传落日志
+          DispatchQueue.main.async { result(granted) }
+        }
       default:
         result(FlutterMethodNotImplemented)
       }
