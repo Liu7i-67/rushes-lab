@@ -1,0 +1,61 @@
+import Flutter
+import UIKit
+import UserNotifications
+
+/// PushBridge — APNs 系统推送桥(MethodChannel `ms_app/push`,feat/app-push-notification)。
+///
+/// 职责(纯转发,无业务):
+/// - `apnsToken` {token}:AppDelegate didRegisterForRemoteNotifications 回调的
+///   device token(hex 小写)转发 Dart(是否上报由 Dart 按登录态决定);
+/// - `notificationTap` {action,title,body}:点击通知转发 Dart(Dart 跳
+///   /notifications);**冷启动竞态兜底**:invokeMethod 是 fire-and-forget,
+///   Dart handler 未挂载时静默丢——tap 同时落 [pendingTap] 静态缓存,Dart 侧
+///   挂好 handler 后经 `popPendingTap` 拉取(拉取即清,单会话至多消费一次;
+///   进程重启缓存天然清零)。
+/// handler 与通知回调均在主线程,channel 引用随单例缓存(仿 IosBgTask)。
+final class PushBridge {
+  static let shared = PushBridge()
+  private var channel: FlutterMethodChannel?
+
+  /// 冷启动点击缓存:tap invoke 早于 Dart handler 挂载时保留,待 popPendingTap 拉取。
+  private static var pendingTap: [String: Any]?
+
+  private init() {}
+
+  /// AppDelegate.didInitializeImplicitFlutterEngine 内注册(applicationRegistrar.messenger())。
+  func register(with messenger: FlutterBinaryMessenger) {
+    let ch = FlutterMethodChannel(name: "ms_app/push", binaryMessenger: messenger)
+    channel = ch
+    ch.setMethodCallHandler { [weak self] call, result in
+      guard let self else { return result(FlutterMethodNotImplemented) }
+      switch call.method {
+      case "popPendingTap":
+        let pending = Self.pendingTap
+        Self.pendingTap = nil
+        result(pending)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  /// device token 转发 Dart(已登录才上报 POST /devices/push-token,Dart 侧判)。
+  func sendApnsToken(_ token: String) {
+    channel?.invokeMethod("apnsToken", arguments: ["token": token])
+  }
+
+  /// 点击通知转发:payload 只取 alert 文案(全 String,StandardMessageCodec
+  /// 编解码安全;userInfo 含 AnyHashable 键,直接透传不可靠)。先落 pending
+  /// 再 invoke——invoke 已达则 Dart 直处理(pending 留存无害,attach 只 pop 一次),
+  /// invoke 被丢则 Dart attach 后 popPendingTap 拉回。
+  func sendNotificationTap(_ response: UNNotificationResponse) {
+    let content = response.notification.request.content
+    let payload: [String: Any] = [
+      "action": response.actionIdentifier,
+      "title": content.title,
+      "body": content.body,
+    ]
+    Self.pendingTap = payload
+    channel?.invokeMethod("notificationTap", arguments: payload)
+  }
+}

@@ -1064,3 +1064,19 @@ class SubscriptionUpdateIn(BaseModel):
 
     channels: list[str] | None = None
     wecom_webhook: str | None = None
+
+
+# ─── 推送设备 token(/api/v1/devices;2026-12-04 iOS APNs 系统推送)────────────
+PushPlatform = Literal["ios"]
+
+
+class PushTokenIn(BaseModel):
+    """POST / DELETE /api/v1/devices/push-token 入参 —— 上报 / 注销 device token。
+
+    platform 本期仅 'ios'(Literal 层直接拦,422);token 1..256 与
+    push_device_tokens.token 列宽同口径(APNs hex 实际 128 字符,宽松留
+    厂商格式余量)。
+    """
+
+    platform: PushPlatform
+    token: str = Field(min_length=1, max_length=256)

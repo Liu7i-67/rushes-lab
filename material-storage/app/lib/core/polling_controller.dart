@@ -8,11 +8,13 @@
 library;
 
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/widgets.dart';
 
 import 'api/ms_api.dart';
 import '../models/notification.dart' show NotificationItem;
+import '../services/message_foreground.dart' show MessageForeground;
 import '../services/notifier.dart' show Notifier;
 import 'session.dart';
 
@@ -93,7 +95,13 @@ abstract class PollingController extends ChangeNotifier
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      stop(); // 进后台即停
+      // 进后台即停;例外(feat/app-push-notification 安卓过渡):常驻消息
+      // 服务占槽(登录且槽活着)时主 isolate 随前台服务保活,后台保持本
+      // 30s 轮询弹本地横幅;iOS 靠 APNs 行为一字不变(恒停);登出态/槽
+      // 不在照旧停(syncGate 登出停轮逻辑不受影响)。
+      if (!(Platform.isAndroid && MessageForeground.I.slotAlive)) {
+        stop();
+      }
     }
     // inactive(iOS 下拉通知/过渡态)不停:仍是前台语义
   }

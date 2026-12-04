@@ -829,3 +829,30 @@ class ProjectSubscription(Base, TimestampMixin):
         UniqueConstraint("user_id", "project_id", name="uq_project_subscriptions_user_project"),
         Index("ix_project_subscriptions_project_id", "project_id"),
     )
+
+
+class PushDeviceToken(Base, TimestampMixin):
+    """推送设备 token — iOS APNs 系统推送(2026-12-04,迁移 0026)。
+
+    一行 = 一台设备的一次注册:user 在 App 内登录后上报 device token,
+    (platform, token) 唯一 —— 同设备重装 / 重登走 upsert(router 层),
+    updated_at 即「最后上报时间」。本期应用层只放 'ios',列宽 String(16)
+    留厂商扩展(如 android/fcm)。
+    - sandbox 与 production 的 device token 不同,因此开发/正式包 token
+      混存无碍(发送侧 env 开关 apns_use_sandbox 隔离,失效 token 由
+      services/push_apns.py 收到 410 时清理);
+    - user 物理删除由 FK CASCADE 兜底;发送与清理逻辑在
+      app/services/push_apns.py,CRUD 在 app/routers/devices.py。
+    """
+    __tablename__ = "push_device_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    platform: Mapped[str] = mapped_column(String(16), nullable=False)
+    token: Mapped[str] = mapped_column(String(256), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("platform", "token", name="uq_push_device_tokens_platform_token"),
+    )

@@ -25,7 +25,9 @@ import 'core/transfers/upload_reconcile.dart' show UploadReconciler;
 import 'features/assets/upload_sheet.dart' show notifyUploadSuccess;
 import 'services/app_log.dart';
 import 'services/ios_bg_task.dart';
+import 'services/message_foreground.dart';
 import 'services/notifier.dart';
+import 'services/push_bridge.dart';
 import 'services/transfer_foreground.dart';
 import 'theme/theme_controller.dart';
 
@@ -99,6 +101,18 @@ Future<void> main() async {
   // Session 门控(登录/登出/401 清会话即经 syncGate 起停,仅前台+已登录才轮)
   unreadPoller.attach();
   session.addListener(unreadPoller.syncGate);
+  // feat/app-push-notification:iOS APNs 桥——handler 挂载 + 冷启动 tap 拉取
+  // (非 iOS no-op);Session 门控接登录态:登录 → token 上报/iOS 通知权限
+  // 补请一次,登出 → token 注销(全 best-effort,失败仅日志)。
+  PushBridge.I.attach();
+  session.addListener(PushBridge.I.syncSession);
+  // feat/app-push-notification(安卓过渡):常驻消息服务单槽仲裁——登录占槽
+  // 常驻「消息提醒运行中」,传输会话让位/回收(仅通知文案切换,见
+  // message_foreground.dart);登出停;slotAlive 驱动后台轮询 gate(见
+  // polling_controller 生命周期分支)。仅 Android;失败静默不重试轰炸。
+  session.addListener(() {
+    MessageForeground.I.sync(session.me != null);
+  });
   // B9 维护横幅轮询(§8.12):同一节拍器,**门控不同——前台即轮、不分登录态**
   // (仅要求探活就绪;登录页同样轮询展示)
   maintenanceBanner.attach();
