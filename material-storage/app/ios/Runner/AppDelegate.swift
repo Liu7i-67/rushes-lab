@@ -82,8 +82,8 @@ import UserNotifications
   /// 前台展示(2026-12-04 真机排查实证的缺口):APNs 远程推送在 App **前台**
   /// 时走 willPresent,flutter_local_notifications 的 delegate 只认自己注册的
   /// 本地通知请求,对 remote 返回空 → 前台静默(后台/杀进程展示是系统行为,
-  /// 不走这里,不受影响)。对远程推送直接给 banner+list+sound;本地通知
-  /// (传输完成横幅等)照旧走 super 链路零变化。
+  /// 不走这里,不受影响)。对远程推送直接给 banner+list+sound+badge(badge 随
+  /// aps.badge 即时更新桌面角标);本地通知(传输完成横幅等)照旧走 super 链路零变化。
   override func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     willPresent notification: UNNotification,
@@ -91,7 +91,7 @@ import UserNotifications
       -> Void
   ) {
     if notification.request.trigger is UNPushNotificationTrigger {
-      completionHandler([.banner, .list, .sound])
+      completionHandler([.banner, .list, .sound, .badge])
       return
     }
     super.userNotificationCenter(

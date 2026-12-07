@@ -21,13 +21,16 @@
 ///    时自动落 UNNotificationSound.defaultSound,见插件 iOS 源
 ///    FlutterLocalNotificationsPlugin.m `buildStandardNotificationContent`;
 ///    `sound` 参数只认包内自定义文件名,默认提示音走 presentSound 即可)、
-///    `badgeNumber: 1` + present 四项显式开(前台 willPresent 的
+///    present 四项显式开(前台 willPresent 的
 ///    presentationOptions 由插件按 per-notification present 标志给出,
-///    iOS 14+ 走 presentBanner/presentList)——见 [kTransferDarwinDetails];
+///    iOS 14+ 走 presentBanner/presentList)——见 [kTransferDarwinDetails]
+///    (2026-12-07 角标收敛:不再携带 badgeNumber/presentBadge,横幅/列表/
+///    提示音不变,桌面角标唯一收敛到通知未读数同步链路);
 /// ③ **平台限制(文档记录,不强解)**:iOS 无前台服务机制,app 挂起后 Dart
 ///    冻结、传输本身暂停,不存在「挂起后仍完成并发通知」;本批覆盖的是
 ///    前台/刚切后台(未挂起)窗口。真机验证留人工:iOS 前台切后台数秒内
-///    传完 → 收到横幅+提示音;角标观感(badgeNumber=1)是否接受。
+///    传完 → 收到横幅+提示音;桌面角标不再被本通知改写(badgeNumber 已移除,
+///    角标由通知未读数同步链路统一管理)。
 ///
 /// 降级哲学(与 AppLog 同款):插件初始化/权限/发送任何一步失败都静默,系统
 /// 通知整体不可用只损失「后台感知」,不影响业务流。单测注入 sink/schedule/
@@ -471,7 +474,10 @@ class Notifier {
 ///   自动落默认提示音(flutter_local_notifications 22.3.2
 ///   FlutterLocalNotificationsPlugin.m buildStandardNotificationContent),
 ///   前台/后台一致,无需自定义 sound 文件;
-/// - `badgeNumber: 1` + `presentBadge` — 到达亮角标;
+/// - `presentBadge: false` 且不携带 `badgeNumber`(2026-12-07 角标收敛)—
+///   横幅/列表/提示音不变,只是不再改写桌面角标:传输完成不是通知中心的
+///   未读条目,角标唯一收敛到通知未读数同步链路(APNs `aps.badge` +
+///   `PushBridge.setBadgeCount`),防后台传输把真实未读数覆盖成 1;
 /// - `presentBanner`/`presentList`(iOS 14+ 前台 banner + 通知中心列表)
 ///   与 `presentAlert`(iOS <14)显式开,不依赖初始化默认值;willPresent 的
 ///   presentationOptions 由插件自带 delegate 按这些标志给出(delegate 挂接见
@@ -483,8 +489,7 @@ const kTransferDarwinDetails = DarwinNotificationDetails(
   presentBanner: true,
   presentList: true,
   presentSound: true,
-  presentBadge: true,
-  badgeNumber: 1,
+  presentBadge: false,
   threadIdentifier: Notifier._channelId,
   interruptionLevel: InterruptionLevel.active,
 );

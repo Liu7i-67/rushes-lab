@@ -392,7 +392,7 @@ void main() {
   });
 
   group('J3 iOS Darwin 展示配置(静态钉字段,真机验证留人工)', () {
-    test('kTransferDarwinDetails:interruptionLevel=active + 声音/角标/前台 banner', () {
+    test('kTransferDarwinDetails:interruptionLevel=active + 声音/前台 banner(不写死角标)', () {
       // 配置依据(flutter_local_notifications 22.3.2 本地缓存源码):
       // - InterruptionLevel.active → UNNotificationInterruptionLevel.active
       //   (lib/src/platform_specifics/darwin/interruption_level.dart);
@@ -408,8 +408,12 @@ void main() {
         reason: 'iOS 15+:立即呈现并点亮屏幕',
       );
       expect(d.presentSound, isTrue, reason: '原生侧自动落默认提示音');
-      expect(d.badgeNumber, 1, reason: '到达亮角标');
-      expect(d.presentBadge, isTrue);
+      // ios-badge-sync(2026-12-07):传输完成本地通知不是通知中心未读条目,
+      // 不再写死角标(原 badgeNumber:1 会把真实未读数 N 覆盖成 1,或在 0 未读
+      // 时无故亮起 1);桌面角标唯一由「通知未读数同步」管理
+      // (APNs aps.badge + PushBridge.setBadgeCount)。
+      expect(d.badgeNumber, isNull, reason: '本地传输通知不写死角标,由通知未读数统一管理');
+      expect(d.presentBadge, isFalse);
       expect(d.presentBanner, isTrue, reason: 'iOS 14+ 前台 banner');
       expect(d.presentList, isTrue, reason: 'iOS 14+ 前台入通知中心列表');
       expect(d.presentAlert, isTrue, reason: 'iOS <14 前台 alert 兼容');

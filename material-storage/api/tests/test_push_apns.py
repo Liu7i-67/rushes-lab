@@ -3,9 +3,10 @@
 策略:monkeypatch ``push_apns._get_apns_client`` 注入 stub client(记录
 NotificationRequest / 按脚本回放 NotificationResult),真 `NotificationResult`
 来自 aioapns(is_successful 语义不被测替身伪造);monkeypatch
-``push_apns.get_settings`` 控制开关。覆盖:payload 结构 / body 截断 / 410
-Unregistered 删 token / 异常不抛返回计数 / 未配置 no-op 不触 client /
-懒单例构造参数与复用 / create_notification 钩子在 send_email=False 时仍扇出。
+``push_apns.get_settings`` 控制开关。覆盖:payload 结构 / body 截断 / badge
+未读数同步(显式直用 / 无 token 短路 / 查库失败降级)/ 410 Unregistered 删
+token / 异常不抛返回计数 / 未配置 no-op 不触 client / 懒单例构造参数与复用 /
+create_notification 钩子在 send_email=False 时仍扇出。
 """
 from __future__ import annotations
 
@@ -59,16 +60,28 @@ def token_row(token: str) -> SimpleNamespace:
 
 
 class StubDB:
-    """最小 async db 替身:execute 返预置 token 行,delete/commit 记录。"""
+    """最小 async db 替身:第 1 次 execute 返 token 行,第 2 次返未读数;
+    delete/commit 记录;fail_unread=True 时第 2 次查库抛异常(降级用例)。"""
 
-    def __init__(self, tokens: list[SimpleNamespace]) -> None:
+    def __init__(
+        self,
+        tokens: list[SimpleNamespace],
+        unread_count: int = 1,
+        fail_unread: bool = False,
+    ) -> None:
         self.execute_rows = list(tokens)
+        self.unread_count = unread_count
+        self.fail_unread = fail_unread
         self.deleted: list[SimpleNamespace] = []
         self.commits = 0
         self.execute_calls = 0
 
     async def execute(self, _stmt: object) -> SimpleNamespace:
         self.execute_calls += 1
+        if self.execute_calls >= 2:
+            if self.fail_unread:
+                raise RuntimeError("unread query boom")
+            return SimpleNamespace(scalar_one=lambda: self.unread_count)
         return SimpleNamespace(
             scalars=lambda: SimpleNamespace(all=lambda: list(self.execute_rows)),
         )
@@ -131,7 +144,7 @@ async def test_payload_structure_with_link(monkeypatch: pytest.MonkeyPatch) -> N
     client = StubClient([OK])
     install(monkeypatch, client, apns_settings())
     uid = uuid.uuid4()
-    db = StubDB([token_row("a" * 64)])
+    db = StubDB([token_row("a" * 64)], unread_count=3)
 
     sent = await push_apns.send_to_user(
         db, user_id=uid, kind="upload_alert", title="有新素材",
@@ -147,7 +160,7 @@ async def test_payload_structure_with_link(monkeypatch: pytest.MonkeyPatch) -> N
     assert msg["aps"]["alert"] == {"title": "有新素材", "body": "患者原片已上传"}
     assert msg["aps"]["sound"] == "default"
     assert msg["aps"]["thread-id"] == "upload_alert"
-    assert "badge" not in msg["aps"]  # badge 不设(通知中心未读数应用内自管)
+    assert msg["aps"]["badge"] == 3  # 未显式传 badge → 查库补真实未读数
     assert msg["kind"] == "upload_alert"
     assert msg["link"] == "https://h/ms-static/web/projects/p"
 
@@ -165,6 +178,65 @@ async def test_payload_no_link_and_body_truncated(monkeypatch: pytest.MonkeyPatc
     msg = client.requests[0].message  # type: ignore[attr-defined]
     assert "link" not in msg  # link 非必填,无则不塞 custom
     assert len(msg["aps"]["alert"]["body"]) == 300  # 截断防超 4KB payload
+
+
+# ─── badge 同步(未读数 / 显式 / 降级)────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_explicit_badge_no_extra_query_and_negative_clamped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式 badge 直用(0 合法)且不再查未读数;负数 clamp 到 0。"""
+    client = StubClient([OK])
+    install(monkeypatch, client, apns_settings())
+    db = StubDB([token_row("a" * 64)])
+
+    sent = await push_apns.send_to_user(
+        db, user_id=uuid.uuid4(), kind="upload_alert", title="t", badge=0,
+    )
+    assert sent == 1
+    msg = client.requests[0].message  # type: ignore[attr-defined]
+    assert msg["aps"]["badge"] == 0  # badge=0 是合法值(清角标),不按缺省跳过
+    assert db.execute_calls == 1  # 显式传入 → 不产生查未读数的第 2 次 execute
+
+    client2 = StubClient([OK])
+    install(monkeypatch, client2, apns_settings())
+    db2 = StubDB([token_row("b" * 64)])
+    await push_apns.send_to_user(
+        db2, user_id=uuid.uuid4(), kind="upload_alert", title="t", badge=-2,
+    )
+    msg2 = client2.requests[0].message  # type: ignore[attr-defined]
+    assert msg2["aps"]["badge"] == 0  # 负数 clamp 0
+
+
+@pytest.mark.asyncio
+async def test_no_ios_token_skips_unread_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无 iOS token 短路返回 0,不产生查未读数的第 2 次 execute。"""
+    client = StubClient([OK])
+    install(monkeypatch, client, apns_settings())
+    db = StubDB([], unread_count=5)
+
+    sent = await push_apns.send_to_user(
+        db, user_id=uuid.uuid4(), kind="upload_alert", title="t",
+    )
+    assert sent == 0
+    assert db.execute_calls == 1  # 只查 token,未查未读数
+
+
+@pytest.mark.asyncio
+async def test_unread_query_failure_degrades_without_badge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """查未读数失败 → 降级不写 aps.badge,推送照常发出(best-effort)。"""
+    client = StubClient([OK])
+    install(monkeypatch, client, apns_settings())
+    db = StubDB([token_row("a" * 64)], fail_unread=True)
+
+    sent = await push_apns.send_to_user(
+        db, user_id=uuid.uuid4(), kind="upload_alert", title="t",
+    )
+    assert sent == 1  # 计数查询异常不拦推送
+    msg = client.requests[0].message  # type: ignore[attr-defined]
+    assert "badge" not in msg["aps"]
 
 
 # ─── 410 / Unregistered → 删 token ────────────────────────────────────────────

@@ -6,7 +6,10 @@
 ///   granted=false(明确拒绝)同置闸(有效结论,不重复打扰);
 /// - 非 iOS 平台(platformOverride=false):attach/syncSession 全程 no-op,
 ///   不触碰平台通道;
-/// - 登出注销已上报 token(DELETE best-effort);
+/// - 登出注销已上报 token(DELETE best-effort)+ 下发 setBadgeCount(0)
+///   清桌面角标(防残留前账号未读);
+/// - setBadgeCount 桌面角标同步(ios-badge-sync):无同值短路(连续同值也
+///   每次下发)/负数 clamp 0/通道异常静默吞/非 iOS 零通道调用。
 /// - popPendingTap / notificationTap:冷启动拉取与运行期点击均可触发注入回调。
 /// 通道 mock=TestDefaultBinaryMessenger(ios_bg_task_test 同款);平台门控经
 /// platformOverride 注入(桌面宿主 dart:io Platform.isIOS 恒 false)。
@@ -69,6 +72,8 @@ void main() {
   var requestAuthThrows = false;
   var granted = true;
   final taps = <int>[]; // onNotificationTap 触发次数收集
+  final badgeCalls = <int>[]; // setBadgeCount 入参记录(角标同步用例断言)
+  var badgeThrows = false; // setBadgeCount 抛 PlatformException(异常吞掉用例)
 
   /// attach 的 popPendingTap/getApnsToken 与 syncSession 的上报/权限链全是
   /// fire-and-forget:推两轮事件循环排空微任务。
@@ -100,6 +105,8 @@ void main() {
     requestAuthThrows = false;
     granted = true;
     taps.clear();
+    badgeCalls.clear();
+    badgeThrows = false;
     PushBridge.I.resetForTest();
     PushBridge.I.onNotificationTap = () => taps.add(taps.length);
     session
@@ -117,6 +124,10 @@ void main() {
               requestAuthCalls++;
               if (requestAuthThrows) throw PlatformException(code: 'push-test');
               return granted;
+            case 'setBadgeCount':
+              if (badgeThrows) throw PlatformException(code: 'push-test');
+              badgeCalls.add((call.arguments as Map)['count'] as int);
+              return null;
           }
           return null;
         });
@@ -283,6 +294,42 @@ void main() {
 
     expect(api.devices.deleted, [_kToken], reason: '登出注销已上报 token');
     expect(api.devices.registered, [_kToken], reason: 'pending 有意不清(防漏报)');
+    expect(badgeCalls, [0], reason: '登出清会话即清桌面角标,防残留前账号未读');
+  });
+
+  group('setBadgeCount(桌面角标同步)', () {
+    test('正常下发与负数兜底:连续同值不短路,-5 clamp 0', () async {
+      await PushBridge.I.setBadgeCount(3);
+      await PushBridge.I.setBadgeCount(0);
+      await PushBridge.I.setBadgeCount(0);
+      await PushBridge.I.setBadgeCount(-5);
+
+      expect(badgeCalls, [
+        3,
+        0,
+        0,
+        0,
+      ], reason: '不做同值短路(OS 角标可能被 APNs/历史残留改写,每次都强制对齐);负数归零');
+      expect(calls.length, 4, reason: '每次调用都真实下发通道');
+    });
+
+    test('通道异常静默吞:PlatformException 不外抛(best-effort 不影响业务流)', () async {
+      badgeThrows = true;
+
+      await PushBridge.I.setBadgeCount(2); // 不抛即通过
+
+      expect(calls.single.method, 'setBadgeCount', reason: '通道确已调用,异常被桥吞掉');
+      expect(badgeCalls, isEmpty, reason: '失败路径无成功下发记录,且不向上传播');
+    });
+
+    test('非 iOS 静默 no-op:platformOverride=false 零通道调用', () async {
+      PushBridge.platformOverride = () => false;
+
+      await PushBridge.I.setBadgeCount(5);
+
+      expect(calls, isEmpty, reason: 'supported=false 不触通道');
+      expect(badgeCalls, isEmpty);
+    });
   });
 
   group('通知点击(tap)', () {

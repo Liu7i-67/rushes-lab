@@ -2,9 +2,9 @@
 
 职责:
 - ``send_to_user`` — 查 push_device_tokens(user_id + platform='ios'),逐 token
-  发 NotificationRequest(aps alert + sound + thread-id,custom 带 kind/link);
-  返回成功条数;全函数 try/except 包裹**绝不 raise**(失败仅 log,不影响
-  调用方落库 / 主流程,对齐 wecom_webhook 的 best-effort 语义)。
+  发 NotificationRequest(aps alert + sound + thread-id + badge,custom 带
+  kind/link);返回成功条数;全函数 try/except 包裹**绝不 raise**(失败仅
+  log,不影响调用方落库 / 主流程,对齐 wecom_webhook 的 best-effort 语义)。
 - 失效 token 清理:APNs 对已卸载 / 注销的 token 返回 410 Gone +
   reason=Unregistered(aioapns 无专用异常,只有结果码)→ 删该行,避免
   每次通知都对着死 token 白发;sandbox / production token 不同,混存无碍。
@@ -29,10 +29,10 @@ import logging
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.tables import PushDeviceToken
+from app.db.tables import Notification, PushDeviceToken
 from app.settings import Settings, get_settings
 
 if TYPE_CHECKING:  # aioapns 只做注解;运行时严禁顶层 import(见下「懒 import」)
@@ -84,23 +84,24 @@ def _get_apns_client(settings: Settings) -> APNs:
 
 def _build_request(
     token: str, *, kind: str, title: str, body: str | None, link: str | None,
+    badge: int | None = None,
 ) -> NotificationRequest:
-    """拼 aps payload(alert / sound / thread-id)+ custom(kind, link)。
+    """拼 aps payload(alert / sound / thread-id / badge)+ custom(kind, link)。
 
-    badge 不设(通知中心红点由应用内未读数自行管理);body 截断到
-    300 字符防超 payload;thread-id = kind 让同业务通知在通知中心折叠。
-    push_type 显式 alert(2026-12-04 hardening):aioapns 4.0 缺省不发
-    ``apns-push-type`` HTTP/2 header,Apple iOS 13+ 规范要求按内容传
-    alert,缺省可能被系统延迟或丢弃。
+    badge 未传时不写该键(缺省语义下 iOS 维持当前角标不变,兼容旧调用方);
+    传入时负数 clamp 到 0。body 截断到 300 字符防超 payload;thread-id = kind
+    让同业务通知在通知中心折叠。push_type 显式 alert(2026-12-04 hardening):
+    aioapns 4.0 缺省不发 ``apns-push-type`` HTTP/2 header,Apple iOS 13+ 规范
+    要求按内容传 alert,缺省可能被系统延迟或丢弃。
     """
-    message: dict[str, Any] = {
-        "aps": {
-            "alert": {"title": title, "body": (body or "")[:_MAX_BODY_CHARS]},
-            "sound": "default",
-            "thread-id": kind,
-        },
-        "kind": kind,
+    aps: dict[str, Any] = {
+        "alert": {"title": title, "body": (body or "")[:_MAX_BODY_CHARS]},
+        "sound": "default",
+        "thread-id": kind,
     }
+    if badge is not None:
+        aps["badge"] = max(0, badge)
+    message: dict[str, Any] = {"aps": aps, "kind": kind}
     if link:
         message["link"] = link
     from aioapns import NotificationRequest, PushType  # 懒 import,钉子见 _get_apns_client
@@ -110,6 +111,36 @@ def _build_request(
         message=message,
         push_type=PushType.ALERT,
     )
+
+
+async def _count_unread(db: AsyncSession, user_id: uuid.UUID) -> int | None:
+    """查当前用户未读通知数作为 aps.badge;查询异常仅记日志返回 None(不拦推送)。
+
+    口径与 routers/notifications.py 的 unread_count 严格一致
+    (user_id 匹配 + read_at IS NULL;user_id 已有索引,零迁移)。
+    """
+    try:
+        res = await db.execute(
+            select(func.count())
+            .select_from(Notification)
+            .where(Notification.user_id == user_id, Notification.read_at.is_(None)),
+        )
+        return int(res.scalar_one())
+    except Exception as e:
+        log.warning(
+            "apns unread count fail user=%s: %s: %s",
+            user_id, type(e).__name__, e,
+        )
+        # 防异常后 session 停在 pending-rollback 态,污染调用方后续同 session
+        # 操作(如邮件路径的 db.get);rollback 自身失败也只记日志,保持 best-effort。
+        try:
+            await db.rollback()
+        except Exception as re_exc:
+            log.warning(
+                "apns unread rollback fail user=%s: %s: %s",
+                user_id, type(re_exc).__name__, re_exc,
+            )
+        return None
 
 
 def _is_unregistered(result: Any) -> bool:
@@ -125,11 +156,14 @@ async def send_to_user(
     title: str,
     body: str | None = None,
     link: str | None = None,
+    badge: int | None = None,
 ) -> int:
     """给 user 全部 iOS 设备发一条系统推送,返回成功条数。**绝不 raise**。
 
     - 未配置 APNs → no-op 返回 0(设备 token 照常可上报,凭证到位即生效);
     - 单个 token 失败不影响其他 token;410/Unregistered 顺手删行;
+    - badge 未显式传入时查未读数补 aps.badge(查失败降级不传,不拦推送);
+      解析放在「无 token 短路」之后,无 iOS 设备不产生多余 DB 查询;
     - 失败日志必须带异常类型名(wecom 教训:超时异常 ``str()`` 为空,
       ``type(e).__name__`` 才可诊断)。
     """
@@ -148,6 +182,9 @@ async def send_to_user(
         if not tokens:
             return 0
 
+        # badge 解析:显式传入直接用;否则查未读数(best-effort,None = 不写该键)
+        resolved_badge = badge if badge is not None else await _count_unread(db, user_id)
+
         sent = 0
         gone: list[PushDeviceToken] = []
         for row in tokens:
@@ -155,6 +192,7 @@ async def send_to_user(
             try:
                 request = _build_request(
                     row.token, kind=kind, title=title, body=body, link=link,
+                    badge=resolved_badge,
                 )
                 result = await client.send_notification(request)
             except Exception as e:
@@ -188,7 +226,10 @@ async def send_to_user(
                 )
         # 成功路径也记一笔(2026-12-04 TestFlight 排查实证:成功静默导致
         # 「发了没收到」无法区分「没发」「发了设备没展示」;失败已有 warning)
-        log.info("apns fanout user=%s kind=%s sent=%d/%d", user_id, kind, sent, len(tokens))
+        log.info(
+            "apns fanout user=%s kind=%s badge=%s sent=%d/%d",
+            user_id, kind, resolved_badge, sent, len(tokens),
+        )
         return sent
     except Exception:
         log.exception("push_apns send_to_user fail user=%s kind=%s", user_id, kind)
