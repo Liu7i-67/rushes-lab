@@ -24,6 +24,7 @@ import '../../widgets/search_field.dart';
 import '../../widgets/toast.dart';
 import 'admin_auto_load.dart';
 import 'admin_user_row.dart';
+import 'claim_member_sheet.dart';
 import 'temp_password_sheet.dart';
 import 'user_form_sheets.dart';
 
@@ -139,8 +140,19 @@ class _AdminUsersPageState extends State<AdminUsersPage>
     _reload();
   }
 
+  /// 认领成员入口(2026-12-07 F1):权限沿用页面既有弱门口径 canManage=
+  /// isUserManager(admin 恒 true,D4 管理员也显示);返回 true = 本次成功
+  /// 认领过至少 1 人 → 刷新主列表(新认领成员立即可见可管)。
+  Future<void> _claimMembers() async {
+    final claimed = await showClaimMemberSheet(context);
+    if (claimed && mounted) _reload();
+  }
+
   @override
   Widget build(BuildContext context) {
+    // 认领成员入口显隐(F1):is_user_manager ?? is_system_admin(Me 构造
+    // 缺省回落 isSystemAdmin);无权限者不可见,直调后端 403 兜底。
+    final canClaim = session.me?.isUserManager ?? false;
     return Scaffold(
       body: Column(
         children: [
@@ -149,6 +161,12 @@ class _AdminUsersPageState extends State<AdminUsersPage>
             title: '用户',
             subtitle: _loading ? null : '共 $_total 名用户',
             actions: [
+              if (canClaim)
+                IconButton(
+                  icon: const Icon(Icons.how_to_reg_outlined),
+                  tooltip: '认领成员',
+                  onPressed: _claimMembers,
+                ),
               IconButton(
                 icon: const Icon(Icons.person_add_alt_1),
                 tooltip: '新建用户',

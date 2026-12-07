@@ -26,8 +26,6 @@ interface Props {
   size?: SelectProps['size'];
 }
 
-let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-
 export function UserPicker({
   value, onChange, multiple = true, placeholder = '搜姓名 / 邮箱 / 用户名…',
   disabled, preset, size,
@@ -38,6 +36,10 @@ export function UserPicker({
   // 导致总是显示自己,'无匹配' 永远不展示)
   const [query, setQuery] = useState('');
   const fetchRef = useRef(0);
+  // 防抖定时器改组件实例级(2026-12-07 方案 §4.2.3):原模块级变量在页面挂多个
+  // UserPicker 实例(审计页操作者筛选 + 用户页编辑弹窗「创建人」等)时会相互
+  // clearTimeout 覆盖,A 实例敲字会取消 B 实例未触发的请求
+  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const keyOf = (u: UserBrief) => u.id;
 
   // 选中 user 的 brief 缓存(用于显示 tag 含 name,不止 value)
@@ -49,10 +51,10 @@ export function UserPicker({
 
   const search = (q: string) => {
     setQuery(q);
-    if (debounceTimer) clearTimeout(debounceTimer);
+    if (debounceTimer.current) clearTimeout(debounceTimer.current);
     const tag = ++fetchRef.current;
     setFetching(true);
-    debounceTimer = setTimeout(async () => {
+    debounceTimer.current = setTimeout(async () => {
       try {
         const { data } = await http.get<UserBrief[]>('/api/v1/users', {
           params: { q, limit: 20 },

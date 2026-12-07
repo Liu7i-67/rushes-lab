@@ -23,11 +23,11 @@ import type { AuditEvent } from '../api/types';
 dayjs.extend(relativeTime);
 dayjs.locale('zh-cn');
 
-// event_type 过滤下拉 = 后端写入全集 70 项 + 「全部」,共 71 行。
+// event_type 过滤下拉 = 后端写入全集 71 项 + 「全部」,共 72 行。
 // (原注释「64 项/65 行」是 2026-10-30 MCP 素材服务时的实数;2026-11-20 手机号绑定/
 // 短信找回密码批次 +5:phone_code_sent / sms_send_failed / phone_bound /
 // phone_reset_denied / password_reset_via_phone;2026-12-03 项目订阅批次 +1:
-// subscription_changed,按本数组实数同步。)
+// subscription_changed;2026-12-07 成员认领批次 +1:user_claimed,按本数组实数同步。)
 // 更早的「61 项/62 行」是 2026-10-28 风控模块口径、「55 项/56 行」是 2026-10-14
 // 口径,均已作废;后续随包回填须同步本数。
 // 注意:Select 未开 tags 模式,showSearch 只能在既有选项里搜,输不了自定义值 —
@@ -40,7 +40,8 @@ const EVENT_TYPES = [
   'access_denied',
   'project_created', 'project_deleted', 'project_restored',
   'project_member_added', 'project_member_removed',
-  'user_created', 'user_updated',
+  // 成员认领(2026-12-07 方案 F8;labels.ts EVENT_TYPE_LABEL 两处同步)
+  'user_created', 'user_updated', 'user_claimed',
   'group_member_added', 'group_member_removed',
   'folder_created', 'sensitive_folder_invited', 'sensitive_folder_revoked',
   'folder_template_changed', 'folder_template_applied',
@@ -157,6 +158,16 @@ const DETAIL_KEY_LABEL: Record<string, string> = {
   old_masked: '原手机号',
   new_masked: '新手机号',
   source: '来源',
+  // 成员认领 / 管理员改创建人(2026-12-07 方案 F8/F9):user_claimed 事件直出键 +
+  // user_updated.changes.created_by 的 old/new 结构键(old/new 也供后续同类 diff 复用;
+  // 白名单制,漏键原样展示不会错)
+  created_by: '创建人',
+  old_created_by: '原创建人',
+  new_created_by: '新创建人',
+  old_created_by_name: '原创建人姓名',
+  new_created_by_name: '新创建人姓名',
+  old: '原值',
+  new: '新值',
 };
 
 export default function AdminAuditPage() {
@@ -244,13 +255,24 @@ export default function AdminAuditPage() {
         }}>
           <Filter size={13} strokeWidth={2} /> 过滤
         </span>
+        {/* F10(2026-12-07):showSearch 自定义 filterOption 同时匹配中文 label 与英文
+            value(antd 默认只按 value 过滤,搜中文必然无结果;照第 277 行项目筛选
+            optionFilterProp 思路改双匹配)。allowClear 点击清空时 v 为 undefined,
+            v ?? '' 兜底回「— 全部 —」(修既有 bug)。 */}
         <Select
           value={filters.event_type}
-          onChange={(v) => { setFilters({ ...filters, event_type: v }); setPage(1); }}
+          onChange={(v) => { setFilters({ ...filters, event_type: v ?? '' }); setPage(1); }}
           style={{ minWidth: 240 }}
           showSearch
           allowClear
-          placeholder="事件类型(可选)"
+          filterOption={(input, option) => {
+            const kw = input.trim().toLowerCase();
+            if (!kw) return true;
+            const label = String(option?.label ?? '').toLowerCase();
+            const val = String(option?.value ?? '').toLowerCase();
+            return label.includes(kw) || val.includes(kw);
+          }}
+          placeholder="事件类型(支持中文/英文搜索)"
           options={EVENT_TYPES.map(t => ({
             value: t,
             label: t ? tlabel(t, EVENT_TYPE_LABEL) : '— 全部 —',

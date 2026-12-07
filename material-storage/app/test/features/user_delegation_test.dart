@@ -109,12 +109,14 @@ class FakeDirectoryApi extends DirectoryApi {
     required String name,
     Object? email,
     required List<String> groupIds,
+    String? createdBy,
   }) async {
     updateCalls.add({
       'id': userId,
       'name': name,
       'email': email,
       'group_ids': groupIds,
+      'created_by': createdBy,
     });
     return DirectoryUser(
       id: userId,

@@ -1,10 +1,12 @@
 /// 审计展示常量(B8;web AdminAuditPage EVENT_TYPES / labels.ts 映射对齐):
-/// 事件类型筛选全集(71 项含『全部』= 70 个事件类型,后端任意字符串精确匹配
+/// 事件类型筛选全集(72 项含『全部』= 71 个事件类型,后端任意字符串精确匹配
 /// 无白名单——新增写入点须回补)与粗分类配色(details 键中文 label 桌面已有,
 /// 移动端挑高频键白名单,缺省回落裸键)。
-/// 计数注释 2026-12-03 项目订阅批次 +1('subscription_changed')时按实数更正:
-/// web AdminAuditPage.tsx 同为 70 事件+『全部』=71;两者事件映射键数
-/// 不同(web labels.ts 多 4 个历史死键,App 无),勿互抄。
+/// 计数注释 2026-12-07 成员认领批次 +1('user_claimed')时按实数更正:
+/// 71 事件+『全部』=72;web AdminAuditPage.tsx 同为 71 事件+『全部』=72;
+/// 两者事件映射键数不同(web labels.ts 多 4 个历史死键,App 无),勿互抄。
+/// 前值 2026-12-03 项目订阅批次 +1('subscription_changed')时更正为
+/// 70 事件+『全部』=71。
 /// 前值 2026-11-20 手机号绑定/短信找回密码批次 +5('phone_code_sent'/
 /// 'sms_send_failed'/'phone_bound'/'phone_reset_denied'/'password_reset_via_phone')
 /// 时更正为 69 事件+『全部』=70。
@@ -24,6 +26,8 @@ const kAuditEventTypes = <String>[
   'project_created', 'project_deleted', 'project_restored',
   'project_member_added', 'project_member_removed',
   'user_created', 'user_updated',
+  // 成员认领(2026-12-07):created_by 归属变更独立事件
+  'user_claimed',
   'group_member_added', 'group_member_removed',
   'folder_created', 'sensitive_folder_invited', 'sensitive_folder_revoked',
   'folder_template_changed', 'folder_template_applied',
@@ -104,6 +108,8 @@ const kAuditEventLabels = <String, String>{
   'share_link_created': '分享链接创建',
   'signed_url_issued': '临时链接签发',
   'upload': '上传',
+  // 成员认领(2026-12-07;web labels.ts 同文案)
+  'user_claimed': '成员认领',
   'user_created': '用户创建',
   'user_updated': '用户更新',
   'user_disabled': '用户停用',
@@ -155,6 +161,14 @@ const kAuditDetailKeyLabels = <String, String>{
   'group_id': '用户组',
   'user_id': '用户',
   'sharer_user_id': '分享者',
+  // 成员认领/管理员改创建人(2026-12-07):user_claimed details 键与
+  // user_updated.changes.created_by 键(web AdminAuditPage DETAIL_KEY_LABEL
+  // 同文案;old/new 前缀键缺省回落裸键)
+  'created_by': '创建人',
+  'old_created_by': '原创建人',
+  'new_created_by': '新创建人',
+  'old_created_by_name': '原创建人姓名',
+  'new_created_by_name': '新创建人姓名',
   'subject': '主体',
   'role': '角色',
   'task_id': '任务',

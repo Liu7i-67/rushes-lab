@@ -307,6 +307,25 @@ class Settings(BaseSettings):
             self.apns_key_id and self.apns_team_id and self.apns_bundle_id and self.apns_key_p8_b64
         )
 
+    # ─── 成员认领来源配置(2026-12-07 member-claim 方案 §4.1.2)────────────────
+    # 允许被组长认领的「原创建人」登录名白名单(逗号分隔,忽略大小写,默认 "evan")。
+    # 按 func.lower(User.username).in_(...) 查出对应 user_id 集合(兼容存量 evan/Evan
+    # 大小写共存对,严禁 scalar_one_or_none)。D2 已拍板:created_by IS NULL 的无源
+    # 历史账号不开放认领,只认白名单内创建人。
+    claimable_creator_usernames: str = Field(
+        "evan",
+        description="逗号分隔的登录名列表(忽略大小写);其创建的账号允许被授权组长认领",
+    )
+
+    @property
+    def claimable_creator_username_list(self) -> list[str]:
+        """白名单解析:逗号拆分 → strip → lower → 去空项(lower 与登录比对口径一致)。"""
+        return [
+            part.strip().lower()
+            for part in self.claimable_creator_usernames.split(",")
+            if part.strip()
+        ]
+
 
 # 单例(import 时 lazy 创建)
 _settings: Settings | None = None

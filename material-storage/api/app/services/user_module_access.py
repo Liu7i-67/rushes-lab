@@ -12,18 +12,26 @@
 不抛 HTTPException:granted 判定返回数据,403/422 的文案与错误码由路由层决定
 (与 deps.require_* 守门在 dep 层抛 403 的惯例不同,本服务供「守门 + 数据过滤」
 两用,调用方还要拿 allowed_group_ids 做列表过滤/建号校验)。
+
+2026-12-07 member-claim 方案 §4.1.2 增认领判定三件套:resolve_claimable_creator_ids
+(白名单登录名 → user_id 集合)+ ClaimDecision/evaluate_claim_status(认领资格
+三态)——搜索(GET /users/claimable)与写(POST /users/{id}/claim)共用同一判定,
+防读写口径漂移;ClaimStatus Literal 定义在本层,app/models 反向 import
+(照 ProjectRole 惯例,models→services 无循环依赖)。
 """
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.tables import GroupMembership, UserCreateGrant
+from app.db.tables import GroupMembership, User, UserCreateGrant
 from app.services.org import get_default_organization
 from app.services.permissions import PermissionsService
+from app.settings import Settings
 
 
 @dataclass(frozen=True)
@@ -63,3 +71,73 @@ async def resolve_user_module_access(
     )
     allowed: frozenset[uuid.UUID] = frozenset(res.scalars().all())
     return UserModuleAccess(is_system_admin=False, allowed_group_ids=allowed)
+
+
+# ─── 成员认领判定(member-claim 方案 §4.1.2/§4.1.3)────────────────────────────
+ClaimStatus = Literal["claimable", "ineligible", "already_claimed"]
+
+
+@dataclass(frozen=True)
+class ClaimDecision:
+    """evaluate_claim_status 结果:三态 status + ASCII reason(前端中文映射,照
+    AssetBatchMoveSkipOut 的 reason 枚举惯例);路由层只按 status 分支转
+    403/409/200,reason 供日志与排查定位。"""
+
+    status: ClaimStatus
+    reason: str
+
+
+async def resolve_claimable_creator_ids(
+    db: AsyncSession,
+    settings: Settings,
+) -> frozenset[uuid.UUID]:
+    """解析可认领创建人白名单为 users.id 集合(lower 登录名 IN 匹配,方案 §4.1.2)。
+
+    严禁 scalar_one_or_none:库内存量存在 evan/Evan 大小写共存对(方案 §2.2
+    陷阱 2),同名多行是预期态,IN 一把查回全集;不硬编码 UUID(多环境不一致)。
+    白名单解析为空 = 功能关闭(恒空集,搜索全 ineligible)。
+    """
+    usernames = settings.claimable_creator_username_list
+    if not usernames:
+        return frozenset()
+    res = await db.execute(
+        select(User.id).where(func.lower(User.username).in_(usernames))
+    )
+    return frozenset(res.scalars().all())
+
+
+def evaluate_claim_status(
+    *,
+    operator_id: uuid.UUID,
+    access: UserModuleAccess,
+    target: User,
+    target_group_ids: set[uuid.UUID],
+    target_is_admin: bool,
+    claimable_creator_ids: frozenset[uuid.UUID],
+) -> ClaimDecision:
+    """认领资格判定(纯函数;优先级严格按方案 §4.1.3 mermaid,勿调序):
+
+    规则 1(严格先于规则 2):
+      ①目标=操作者本人 或 目标是系统管理员 → ineligible(§2.2 陷阱 1:防组长
+        认领管理员账号后停用/重置其密码);
+      ②操作者是系统 admin → 跳过组校验(allowed_group_ids 空集=「不限制」,
+        陷阱 3:不可拿空集做子集校验);
+      ③非 admin:目标无组 → ineligible(D1 空集是任意集合子集的越权口);
+        目标组 ⊄ 授权目标组 → ineligible(含任一越权组)。
+    规则 2:
+      ④创建人判定:created_by ∈ 可认领池且非本人名下 → claimable;
+        created_by IS NULL → ineligible(D2 无源不开放);其余(已被他人认领 /
+        已在自己名下,含 Evan 对自建账号的幂等点击,§4.1.3)→ already_claimed。
+    """
+    if target.id == operator_id or target_is_admin:
+        return ClaimDecision(status="ineligible", reason="self_or_admin")
+    if not access.is_system_admin:
+        if not target_group_ids:
+            return ClaimDecision(status="ineligible", reason="no_group")
+        if not target_group_ids <= set(access.allowed_group_ids):
+            return ClaimDecision(status="ineligible", reason="group_not_allowed")
+    if target.created_by is None:
+        return ClaimDecision(status="ineligible", reason="no_source_creator")
+    if target.created_by in claimable_creator_ids and target.created_by != operator_id:
+        return ClaimDecision(status="claimable", reason="ok")
+    return ClaimDecision(status="already_claimed", reason="claimed")

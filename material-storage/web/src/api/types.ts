@@ -88,6 +88,9 @@ export interface DirectoryUser {
   // 编辑弹窗只读展示;列表/创建响应同字段但列表 UI 不展示。
   // 可选 —— 旧后端无此字段,消费侧 falsy 回落(未绑显示「—」)。
   phone?: string | null;
+  // 成员认领 + 管理员改创建人(2026-12-07 方案 §4.1.5):账号创建人 users.id UUID。
+  // 可选 —— 旧后端无此字段,消费侧 falsy 回落;管理员编辑弹窗回显/提交用。
+  created_by?: string | null;
 }
 
 export interface DirectoryUserCreateOut extends DirectoryUser {
@@ -113,6 +116,33 @@ export interface DirectoryUserUpdateIn {
   name?: string;
   email?: string | null;
   group_ids?: string[];
+  // 成员认领 + 管理员改创建人(2026-12-07 方案 §4.1.5):仅系统管理员可改(非管理员
+  // 携带后端一律 403);前端仅在「实际变更」时携带,未改不传(避免原创建人为 null /
+  // 已停用时重提交原值被后端校验误拦,D5)。
+  created_by?: string;
+}
+
+// ─── 成员认领(2026-12-07 方案 §4.1.4;GET /api/v1/admin/directory/users/claimable)──
+/** 认领判定态(后端唯一真值):claimable = 可认领 / ineligible = 规则 1 拦截(组越权 /
+ *  系统管理员 / 本人 / 无组·无源,D1/D2)/ already_claimed = 创建人非白名单来源(已被认领)。 */
+export type ClaimStatus = 'claimable' | 'ineligible' | 'already_claimed';
+
+/** 认领搜索结果行(镜像后端 ClaimableUserItem;ineligible 时后端不回显 created_by_name,
+ *  防组长窥探越权账号归属,D7 —— 前端也只显示「你无法认领该成员」)。 */
+export interface ClaimableUserItem {
+  id: string;
+  username: string | null;
+  name: string;
+  is_active: boolean;
+  group_names: string[];         // 所属组名称列表(按组名排序,便于组长识别)
+  claim_status: ClaimStatus;
+  created_by_name: string | null;
+}
+
+/** GET /users/claimable 响应(total = 匹配总数,前端用于「仅展示前 N 条」轻提示)。 */
+export interface ClaimableUsersOut {
+  items: ClaimableUserItem[];
+  total: number;
 }
 
 export interface DirectoryGroup {

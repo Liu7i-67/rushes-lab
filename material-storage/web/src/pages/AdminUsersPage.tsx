@@ -25,7 +25,7 @@
 import {
   Alert, App, Button, Empty, Form, Input, Modal, Pagination, Popconfirm, Select, Skeleton, Tooltip,
 } from 'antd';
-import { KeyRound, LockOpen, Pencil, Power, RotateCcw, UserPlus } from 'lucide-react';
+import { KeyRound, LockOpen, Pencil, Power, RotateCcw, UserCheck, UserPlus } from 'lucide-react';
 import { useState } from 'react';
 import dayjs from 'dayjs';
 import { useMe, useCreateUser, useUpdateUser, useDirectoryUserDetail,
@@ -34,8 +34,11 @@ import { useMe, useCreateUser, useUpdateUser, useDirectoryUserDetail,
 import { errorMessage } from '../api/client';
 import { copyToClipboard } from '../utils/copy';
 import { useCompactViewport } from '../lib/use-viewports';
-import type { DirectoryUser, DirectoryUserCreateOut } from '../api/types';
+import type { DirectoryUser, DirectoryUserCreateOut, DirectoryUserUpdateIn } from '../api/types';
 import { GroupSearchSelect } from '../components/GroupSearchSelect';
+import { UserPicker } from '../components/UserPicker';
+// 成员认领(2026-12-07 方案 §4.2.2):弹窗逻辑独立成组件,主页面只放入口按钮(防膨胀)
+import { ClaimMemberModal } from '../components/ClaimMemberModal';
 
 export default function AdminUsersPage() {
   const { data: me } = useMe();
@@ -111,6 +114,12 @@ export default function AdminUsersPage() {
 
 function UsersHeader() {
   const [open, setOpen] = useState(false);
+  // 成员认领(2026-12-07 方案 F1):与「新建用户」并列的次按钮;共享页面级弱门
+  // (is_user_manager ?? is_system_admin,D4 已拍板系统管理员也展示)。页面 gate 已挡
+  // 无权限者,这里按 me 再精确一次(me 未加载期间不显示,避免无权限者闪现入口)。
+  const { data: me } = useMe();
+  const [claimOpen, setClaimOpen] = useState(false);
+  const canClaim = me ? (me.is_user_manager ?? me.is_system_admin) : false;
   return (
     <div style={{
       display: 'flex', alignItems: 'baseline', justifyContent: 'space-between',
@@ -126,11 +135,21 @@ function UsersHeader() {
           本地账号(ADR-0007)创建 / 停用 / 重置密码 — 停用立即撤销全部权限并禁止登录
         </p>
       </div>
-      <Button type="primary" icon={<UserPlus size={14} strokeWidth={2} />}
-              onClick={() => setOpen(true)}>
-        新建用户
-      </Button>
+      <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+        {/* 认领成员:次按钮(default),条件挂载 — 关闭即卸载,搜索框与结果随开随清 */}
+        {canClaim && (
+          <Button icon={<UserCheck size={14} strokeWidth={2} />}
+                  onClick={() => setClaimOpen(true)}>
+            认领成员
+          </Button>
+        )}
+        <Button type="primary" icon={<UserPlus size={14} strokeWidth={2} />}
+                onClick={() => setOpen(true)}>
+          新建用户
+        </Button>
+      </div>
       <CreateUserModal open={open} onClose={() => setOpen(false)} />
+      {claimOpen && <ClaimMemberModal onClose={() => setClaimOpen(false)} />}
     </div>
   );
 }
@@ -464,22 +483,35 @@ function EditUserModal({ user, onClose }: { user: DirectoryUser; onClose: () => 
   // setFieldsValue 会先于 Form 字段注册执行 → 二次打开 name/email/组全空(P1 根治)。
   // detail 未到时不渲染 Form(只渲染 Skeleton),字段注册时初值必然已就位。
   // username 只读不入表单
+  // 管理员改创建人(2026-12-07 方案 §4.2.3,F7):preset 注入当前创建人防裸 UUID 回显
+  // (UserPicker 只预拉前 20 条活跃用户,当前创建人不在其中 / 已停用时 Select 会显示
+  // 一串 UUID;name 兜底「未知用户」)。detail 就位后才渲染 Form,preset 时序无虞。
+  const creatorPreset = detail?.created_by
+    ? [{
+        id: detail.created_by,
+        name: detail.created_by_name ?? '未知用户',
+        username: null, email: null, open_id: null, union_id: null,
+      }]
+    : undefined;
   const submit = async () => {
     // 「详情未回显前保存禁用」双保险:按钮 disabled 之外这里再挡一层 ——
     // 无 detail 提交会以空 group_ids 全量同步,把用户移出全部组
     if (!detail) return;
     try {
       const v = await form.validateFields();
-      await update.mutateAsync({
-        userId: user.id,
-        body: {
-          name: v.name.trim(),
-          // D6: 留空 = 显式提交 null 清空
-          email: v.email?.trim() || null,
-          // D3: 全量同步终态(清空选择 = 移出全部组;后端 diff 加/移双写)
-          group_ids: (v.group_ids ?? []) as string[],
-        },
-      });
+      const body: DirectoryUserUpdateIn = {
+        name: v.name.trim(),
+        // D6: 留空 = 显式提交 null 清空
+        email: v.email?.trim() || null,
+        // D3: 全量同步终态(清空选择 = 移出全部组;后端 diff 加/移双写)
+        group_ids: (v.group_ids ?? []) as string[],
+      };
+      // F7: 仅系统管理员且「实际改了创建人」时携带(未改不传 —— 原创建人为 null /
+      // 已停用时,重提交原值会被后端 422 校验误拦,D5;非管理员携带后端一律 403)
+      if (!isDelegated && v.created_by && v.created_by !== detail.created_by) {
+        body.created_by = v.created_by;
+      }
+      await update.mutateAsync({ userId: user.id, body });
       message.success(`已保存 ${user.name} 的资料`);
       onClose();
     } catch (e) {
@@ -501,6 +533,8 @@ function EditUserModal({ user, onClose }: { user: DirectoryUser; onClose: () => 
                 name: detail.name,
                 email: detail.email ?? '',
                 group_ids: detail.group_ids ?? [],
+                // F7: 创建人回显(仅系统管理员可见字段;无来源 null → undefined 留空)
+                created_by: detail.created_by ?? undefined,
               }}>
           <Form.Item label="登录名" extra="创建后不可改">
             <Input value={user.username || '—'} disabled />
@@ -518,6 +552,15 @@ function EditUserModal({ user, onClose }: { user: DirectoryUser; onClose: () => 
                      extra="留空提交 = 清空邮箱">
             <Input placeholder="zhangsan@example.com" />
           </Form.Item>
+          {/* 管理员改创建人(2026-12-07 方案 §4.2.3,F7):仅 !isDelegated(系统管理员)
+              渲染,非管理员不出现该字段(后端对非 admin 携 created_by 的 PATCH 强拦截
+              403)。复用 UserPicker 单选;creatorPreset 注入当前创建人防裸 UUID 回显 */}
+          {!isDelegated && (
+            <Form.Item name="created_by" label="创建人"
+                       extra="账号归属的负责人;变更后仅新创建人可查看并管理该账号">
+              <UserPicker multiple={false} placeholder="选择创建人" preset={creatorPreset} />
+            </Form.Item>
+          )}
           {/* §13: 组选项按身份切换(条件挂载,两分支 Form.Item 同名 group_ids,提交体不变):
               被授权非管理员 = me.user_create_groups(授权目标组,静态集合);
               管理员 = GroupSearchSelect(§12 服务端检索,既有行为不变)。
