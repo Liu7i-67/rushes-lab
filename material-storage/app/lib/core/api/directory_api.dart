@@ -1,6 +1,7 @@
 /// DirectoryApi — /api/v1/admin/directory 族薄封装(B8;directory.py 实码):
 /// 用户列表(搜索/分页/is_active)、建号(带组+一次性临时密码)、详情、
 /// 编辑(name/email 显式 null 清空/group_ids 全量同步)、启停/重置/解锁、
+/// 认领成员(模糊搜索/认领,2026-12-07;改创建人走 PATCH createdBy)、
 /// 组列表(五组级 flag + 用户模块授权目标组)、组建/编/删
 /// (tri-state PATCH:None=字段省略不动)、组成员列表/加/移。
 /// 用户模块组级授权开放(2026-11-15):list/create/detail/reset-password
@@ -24,15 +25,33 @@ class DirectoryApi {
     int limit = 20,
     int offset = 0,
   }) async {
-    final r = await _api.http.get('/api/v1/admin/directory/users',
-        queryParameters: {
-          'q': q,
-          'is_active': ?isActive,
-          'limit': limit,
-          'offset': offset,
-        });
+    final r = await _api.http.get(
+      '/api/v1/admin/directory/users',
+      queryParameters: {
+        'q': q,
+        'is_active': ?isActive,
+        'limit': limit,
+        'offset': offset,
+      },
+    );
     if (r.statusCode != 200) throw _api.err(r, '用户列表加载失败');
     return DirectoryUsersPage.fromJson(r.data as Map<String, dynamic>);
+  }
+
+  /// GET /users/claimable — 认领成员模糊搜索(2026-12-07 F2;仅 username/
+  /// name 匹配不搜邮箱,limit 默认 20 上限 50;逐行 claim_status 为后端判定
+  /// 唯一真值,ineligible 不回显创建人 D7)。后端路由声明在 /users/{user_id}
+  /// 之前(路径字面量防被解析成 UUID 参数)。
+  Future<ClaimableUsersResult> searchClaimableUsers(
+    String q, {
+    int limit = 20,
+  }) async {
+    final r = await _api.http.get(
+      '/api/v1/admin/directory/users/claimable',
+      queryParameters: {'q': q, 'limit': limit},
+    );
+    if (r.statusCode != 200) throw _api.err(r, '认领搜索失败');
+    return ClaimableUsersResult.fromJson(r.data as Map<String, dynamic>);
   }
 
   /// POST /users — 建号(带组;201 回一次性临时密码,只回显一次)。
@@ -42,12 +61,15 @@ class DirectoryApi {
     String? email,
     List<String> groupIds = const [],
   }) async {
-    final r = await _api.http.post('/api/v1/admin/directory/users', data: {
-      'username': username,
-      'name': name,
-      if (email != null && email.isNotEmpty) 'email': email,
-      'group_ids': groupIds,
-    });
+    final r = await _api.http.post(
+      '/api/v1/admin/directory/users',
+      data: {
+        'username': username,
+        'name': name,
+        if (email != null && email.isNotEmpty) 'email': email,
+        'group_ids': groupIds,
+      },
+    );
     if (r.statusCode != 201) throw _api.err(r, '创建用户失败');
     return DirectoryUserCreated.fromJson(r.data as Map<String, dynamic>);
   }
@@ -60,37 +82,63 @@ class DirectoryApi {
   }
 
   /// PATCH /users/{id} — 编辑:[email] 传 String 或显式 null(清空)都会携带
-  /// 字段(web D6 留空=清空同款);[groupIds] 全量同步终态(D3)。
+  /// 字段(web D6 留空=清空同款);[groupIds] 全量同步终态(D3);[createdBy]
+  /// 非 null 才携带(2026-12-07 F7 改创建人:仅实际变更时传,未改不传——防
+  /// 误触发后端 422/冗余审计 diff;非 admin 手拼 403 后端强拦截)。
   Future<DirectoryUser> updateUser(
     String userId, {
     required String name,
     Object? email,
     required List<String> groupIds,
+    String? createdBy,
   }) async {
-    final r = await _api.http.patch('/api/v1/admin/directory/users/$userId',
-        data: {'name': name, 'email': email, 'group_ids': groupIds});
+    final r = await _api.http.patch(
+      '/api/v1/admin/directory/users/$userId',
+      data: {
+        'name': name,
+        'email': email,
+        'group_ids': groupIds,
+        'created_by': ?createdBy, // null = 字段省略不动(未改不传)
+      },
+    );
     if (r.statusCode != 200) throw _api.err(r, '保存用户失败');
+    return DirectoryUser.fromJson(r.data as Map<String, dynamic>);
+  }
+
+  /// POST /users/{id}/claim — 认领成员(2026-12-07 F5/F6:created_by 变更为
+  /// 当前用户,后端行锁防并发;403 组越权/本人/系统管理员账号,409 已被认领
+  /// detail 含当前创建人姓名——并发抢占透传)。返回更新后的用户行
+  /// (DirectoryUserOut 同款,不含组 ids/names)。
+  Future<DirectoryUser> claimUser(String userId) async {
+    final r = await _api.http.post(
+      '/api/v1/admin/directory/users/$userId/claim',
+    );
+    if (r.statusCode != 200) throw _api.err(r, '认领失败');
     return DirectoryUser.fromJson(r.data as Map<String, dynamic>);
   }
 
   /// POST /users/{id}/disable — 禁用(撤全部 tuple;409 已禁用透传)。
   Future<void> disableUser(String userId) async {
-    final r = await _api.http
-        .post('/api/v1/admin/directory/users/$userId/disable');
+    final r = await _api.http.post(
+      '/api/v1/admin/directory/users/$userId/disable',
+    );
     if (r.statusCode != 200) throw _api.err(r, '停用失败');
   }
 
   /// POST /users/{id}/enable — 启用(重建组 tuple;409 已启用透传)。
   Future<void> enableUser(String userId) async {
-    final r = await _api.http.post('/api/v1/admin/directory/users/$userId/enable');
+    final r = await _api.http.post(
+      '/api/v1/admin/directory/users/$userId/enable',
+    );
     if (r.statusCode != 200) throw _api.err(r, '启用失败');
   }
 
   /// POST /users/{id}/reset-password — 新一次性临时密码(顺带清登录锁;
   /// 已禁用 409 透传)。
   Future<String> resetPassword(String userId) async {
-    final r = await _api.http
-        .post('/api/v1/admin/directory/users/$userId/reset-password');
+    final r = await _api.http.post(
+      '/api/v1/admin/directory/users/$userId/reset-password',
+    );
     if (r.statusCode != 200) throw _api.err(r, '重置密码失败');
     return ((r.data as Map<String, dynamic>)['temporary_password'] ?? '')
         as String;
@@ -98,8 +146,9 @@ class DirectoryApi {
 
   /// POST /users/{id}/unlock — 解登录锁(清三形态 + 连带清近 24h 失败 IP)。
   Future<UnlockResult> unlockUser(String userId) async {
-    final r =
-        await _api.http.post('/api/v1/admin/directory/users/$userId/unlock');
+    final r = await _api.http.post(
+      '/api/v1/admin/directory/users/$userId/unlock',
+    );
     if (r.statusCode != 200) throw _api.err(r, '解锁失败');
     final j = r.data as Map<String, dynamic>;
     return UnlockResult(
@@ -121,8 +170,10 @@ class DirectoryApi {
     int limit = 50,
     int offset = 0,
   }) async {
-    final r = await _api.http.get('/api/v1/admin/directory/groups',
-        queryParameters: {'q': q, 'limit': limit, 'offset': offset});
+    final r = await _api.http.get(
+      '/api/v1/admin/directory/groups',
+      queryParameters: {'q': q, 'limit': limit, 'offset': offset},
+    );
     if (r.statusCode != 200) throw _api.err(r, '用户组加载失败');
     return ((r.data as List? ?? const []))
         .map((e) => DirectoryGroup.fromJson(e as Map<String, dynamic>))
@@ -140,15 +191,18 @@ class DirectoryApi {
     bool canDeleteFiles = false,
     List<String> userCreateGroupIds = const [],
   }) async {
-    final r = await _api.http.post('/api/v1/admin/directory/groups', data: {
-      'name': name,
-      'description': description,
-      'can_create_project': canCreateProject,
-      'can_manage_folder_templates': canManageFolderTemplates,
-      'can_create_artist_account': canCreateArtistAccount,
-      'can_delete_files': canDeleteFiles,
-      'user_create_group_ids': userCreateGroupIds,
-    });
+    final r = await _api.http.post(
+      '/api/v1/admin/directory/groups',
+      data: {
+        'name': name,
+        'description': description,
+        'can_create_project': canCreateProject,
+        'can_manage_folder_templates': canManageFolderTemplates,
+        'can_create_artist_account': canCreateArtistAccount,
+        'can_delete_files': canDeleteFiles,
+        'user_create_group_ids': userCreateGroupIds,
+      },
+    );
     if (r.statusCode != 201) throw _api.err(r, '创建用户组失败');
     return DirectoryGroup.fromJson(r.data as Map<String, dynamic>);
   }
@@ -168,17 +222,19 @@ class DirectoryApi {
     bool? canDeleteFiles,
     List<String>? userCreateGroupIds,
   }) async {
-    final r = await _api.http.patch('/api/v1/admin/directory/groups/$groupId',
-        data: {
-          'name': ?name,
-          'description': description,
-          'can_create_project': ?canCreateProject,
-          'can_delete_project': ?canDeleteProject,
-          'can_manage_folder_templates': ?canManageFolderTemplates,
-          'can_create_artist_account': ?canCreateArtistAccount,
-          'can_delete_files': ?canDeleteFiles,
-          'user_create_group_ids': ?userCreateGroupIds,
-        });
+    final r = await _api.http.patch(
+      '/api/v1/admin/directory/groups/$groupId',
+      data: {
+        'name': ?name,
+        'description': description,
+        'can_create_project': ?canCreateProject,
+        'can_delete_project': ?canDeleteProject,
+        'can_manage_folder_templates': ?canManageFolderTemplates,
+        'can_create_artist_account': ?canCreateArtistAccount,
+        'can_delete_files': ?canDeleteFiles,
+        'user_create_group_ids': ?userCreateGroupIds,
+      },
+    );
     if (r.statusCode != 200) throw _api.err(r, '保存用户组失败');
     return DirectoryGroup.fromJson(r.data as Map<String, dynamic>);
   }
@@ -191,8 +247,9 @@ class DirectoryApi {
 
   /// GET /groups/{id}/members — 组内成员列表。
   Future<List<GroupMember>> listMembers(String groupId) async {
-    final r =
-        await _api.http.get('/api/v1/admin/directory/groups/$groupId/members');
+    final r = await _api.http.get(
+      '/api/v1/admin/directory/groups/$groupId/members',
+    );
     if (r.statusCode != 200) throw _api.err(r, '成员列表加载失败');
     return ((r.data as List? ?? const []))
         .map((e) => GroupMember.fromJson(e as Map<String, dynamic>))
@@ -201,15 +258,18 @@ class DirectoryApi {
 
   /// POST /groups/{id}/members — 加成员(400 已禁用 / 409 已在组中透传)。
   Future<void> addMember(String groupId, String userId) async {
-    final r = await _api.http.post('/api/v1/admin/directory/groups/$groupId/members',
-        data: {'user_id': userId});
+    final r = await _api.http.post(
+      '/api/v1/admin/directory/groups/$groupId/members',
+      data: {'user_id': userId},
+    );
     if (r.statusCode != 201) throw _api.err(r, '添加成员失败');
   }
 
   /// DELETE /groups/{id}/members/{user_id} — 移除成员。
   Future<void> removeMember(String groupId, String userId) async {
     final r = await _api.http.delete(
-        '/api/v1/admin/directory/groups/$groupId/members/$userId');
+      '/api/v1/admin/directory/groups/$groupId/members/$userId',
+    );
     if (r.statusCode != 200) throw _api.err(r, '移出成员失败');
   }
 }

@@ -5,6 +5,9 @@
 /// 数据源切换——仅 me.userCreateGroups 范围内本地选择(groups 接口 admin-only,
 /// 非 admin 403),预填=当前所属 ∩ 授权范围,提交体不变(后端 422
 /// invalid_group_ids / 403 归属兜底);admin 走 GroupMultiSelect 远程搜索不变。
+/// 创建人增量(2026-12-07):admin 编辑态增「创建人」UserPickerField 单选
+/// (回显 detail.createdBy,仅实际变更时携带 created_by 提交;非 admin 不渲染,
+/// 后端 403 强拦截)。
 library;
 
 import 'package:flutter/material.dart';
@@ -15,6 +18,7 @@ import '../../models/models.dart';
 import '../../theme/context_tk.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/form_text_field.dart';
+import '../../widgets/pickers/user_picker_field.dart';
 import 'admin_form_skeleton.dart';
 import 'group_multi_select.dart';
 import 'user_form_sheets.dart' show RestrictedGroupSelectField;
@@ -53,6 +57,9 @@ class _EditUserSheetState extends State<_EditUserSheet> {
       session.me?.userCreateGroups ?? const <GroupBrief>[];
   List<DirectoryGroup> _groups = const []; // admin 选择值(GroupMultiSelect)
   List<GroupBrief> _picked = const []; // 非 admin 选择值(受限本地多选)
+  // 创建人选择值(2026-12-07 F7):仅 admin 渲染 UserPickerField 单选;
+  // _load 回显 detail.createdBy(不在 /users 前 20 条或已停用也显姓名不裸 UUID)。
+  List<UserBrief> _creator = const [];
   DirectoryUserDetail? _detail;
   String? _error;
   var _submitting = false;
@@ -84,6 +91,10 @@ class _EditUserSheetState extends State<_EditUserSheet> {
       setState(() {
         _detail = d;
         _groups = all.where((g) => d.groupIds.contains(g.id)).toList();
+        // 创建人回显(2026-12-07 F7):preset 只带 {id, name},姓名缺失显「—」
+        _creator = d.createdBy == null
+            ? const []
+            : [UserBrief(id: d.createdBy!, name: d.createdByName ?? '—')];
       });
     } catch (_) {
       if (!mounted) return;
@@ -102,6 +113,15 @@ class _EditUserSheetState extends State<_EditUserSheet> {
       _submitting = true;
       _error = null;
     });
+    // 改创建人(2026-12-07 F7/F9):仅 admin 且实际变更时携带(未改不传,
+    // 防误触发后端 422/冗余审计 diff);非 admin 恒 null(手拼 403 后端兜底)。
+    final nextCreatorId = (!_restricted && _creator.isNotEmpty)
+        ? _creator.first.id
+        : null;
+    final changedCreatorId =
+        (nextCreatorId != null && nextCreatorId != _detail?.createdBy)
+        ? nextCreatorId
+        : null;
     try {
       await session.api!.directory.updateUser(
         widget.user.id,
@@ -112,6 +132,7 @@ class _EditUserSheetState extends State<_EditUserSheet> {
         groupIds: _restricted
             ? [for (final g in _picked) g.id]
             : [for (final g in _groups) g.id],
+        createdBy: changedCreatorId,
       );
       if (!mounted) return;
       Navigator.of(context).pop(true);
@@ -162,6 +183,19 @@ class _EditUserSheetState extends State<_EditUserSheet> {
             keyboardType: TextInputType.emailAddress,
           ),
           const SizedBox(height: 10),
+          // 创建人字段(2026-12-07 F7):仅 admin 渲染;allowClear=false
+          // (后端 D5 不允许清空创建人)
+          if (!_restricted) ...[
+            UserPickerField(
+              value: _creator,
+              multiple: false,
+              label: '创建人',
+              hint: '选择创建人',
+              allowClear: false,
+              onChanged: (v) => setState(() => _creator = v),
+            ),
+            const SizedBox(height: 10),
+          ],
           if (_restricted)
             RestrictedGroupSelectField(
               allowed: _allowedGroups,

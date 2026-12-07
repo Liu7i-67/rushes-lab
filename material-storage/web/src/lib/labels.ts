@@ -6,14 +6,15 @@
  * - 缺 key 时直接返回 raw token 不报错 — 兼容后端新增 event_type 没同步加 label 的情况
  * - keep mono 字体不变(advisor 决策:跟现有视觉一致性 > 中文渲染纯净)
  *
- * 后端 event_type 写入点全集共 70 种(2026-12-03 实数;项目订阅批次 +1:
- * subscription_changed;上一批 2026-11-20 手机号绑定/短信找回密码 +5:
+ * 后端 event_type 写入点全集共 71 种(2026-12-07 实数;成员认领批次 +1:
+ * user_claimed;上一批 2026-12-03 项目订阅 +1: subscription_changed;再上一批
+ * 2026-11-20 手机号绑定/短信找回密码 +5:
  * phone_code_sent / sms_send_failed / phone_bound / phone_reset_denied /
- * password_reset_via_phone)。本映射表 74 键 = 70 真实 + 4 个历史死键
+ * password_reset_via_phone)。本映射表 75 键 = 71 真实 + 4 个历史死键
  * (approval_card_updated / approval_notified / asset_tag_updated / invite_notified
  * —— 只用于历史行展示、不在过滤下拉,勿删)。
  * 口径演变:55(2026-10-14 及之前;原算式 22+33)→ 61(2026-10-28 风控)→
- * 64(2026-10-30 MCP)→ 69(2026-11-20 手机号)→ 70 本批。全集清单见
+ * 64(2026-10-30 MCP)→ 69(2026-11-20 手机号)→ 70(2026-12-03 订阅)→ 71 本批。全集清单见
  * rushes-spec/material-storage/prod-observability-fix-plan.md 附录 A
  * (W1/W4/W5/W6、风控/MCP/手机号批次随后增补;旧口径「grep 全集 22 种
  * 2026-05-18」已过时,勿按它裁剪映射)
@@ -69,6 +70,9 @@ export const EVENT_TYPE_LABEL: Record<string, string> = {
   // #150 本地目录 CRUD(users/groups)
   user_created: '用户创建',
   user_updated: '用户更新',
+  // ── 成员认领(2026-12-07 方案 F8):组长把 Evan 创建的组内成员认领至自己名下
+  //    (变更 users.created_by);AdminAuditPage EVENT_TYPES 同步 ────────────────────
+  user_claimed: '成员认领',
   user_disabled: '用户停用',
   user_enabled: '用户启用',
   user_password_reset: '密码重置',

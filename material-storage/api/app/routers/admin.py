@@ -154,7 +154,9 @@ _AUDIT_FOLDER_KEYS = frozenset({
     "folder_id", "target_folder_id", "parent_folder_id",
     "old_parent_folder_id", "new_parent_folder_id",
 })
-_AUDIT_USER_KEYS = frozenset({"user_id", "sharer_user_id"})
+# member-claim(2026-12-07 方案 §4.1.6):old/new_created_by 入白名单,user_claimed
+# 详情展开时自动反查最新显示名并保留前 8 位 ID 供溯源
+_AUDIT_USER_KEYS = frozenset({"user_id", "sharer_user_id", "old_created_by", "new_created_by"})
 _AUDIT_GROUP_KEYS = frozenset({"group_id"})
 _AUDIT_DETAIL_SCALAR_KEYS = _AUDIT_FOLDER_KEYS | _AUDIT_USER_KEYS | _AUDIT_GROUP_KEYS
 _AUDIT_DETAIL_SUBJECT_KEY = "subject"  # FGA 串 user:<uuid> / group:<uuid>#member,非 UUID

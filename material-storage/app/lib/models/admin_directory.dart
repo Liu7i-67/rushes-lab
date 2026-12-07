@@ -16,20 +16,22 @@ class DirectoryUser {
     this.resignedAt,
     this.loginLocked = false,
     this.createdByName,
+    this.createdBy,
   });
 
   factory DirectoryUser.fromJson(Map<String, dynamic> j) => DirectoryUser(
-        id: j['id'] as String,
-        username: j['username'] as String?,
-        name: (j['name'] ?? '') as String,
-        email: j['email'] as String?,
-        isActive: (j['is_active'] ?? false) as bool,
-        mustChangePassword: (j['must_change_password'] ?? false) as bool,
-        createdAt: (j['created_at'] ?? '') as String,
-        resignedAt: j['resigned_at'] as String?,
-        loginLocked: (j['login_locked'] ?? false) as bool,
-        createdByName: j['created_by_name'] as String?,
-      );
+    id: j['id'] as String,
+    username: j['username'] as String?,
+    name: (j['name'] ?? '') as String,
+    email: j['email'] as String?,
+    isActive: (j['is_active'] ?? false) as bool,
+    mustChangePassword: (j['must_change_password'] ?? false) as bool,
+    createdAt: (j['created_at'] ?? '') as String,
+    resignedAt: j['resigned_at'] as String?,
+    loginLocked: (j['login_locked'] ?? false) as bool,
+    createdByName: j['created_by_name'] as String?,
+    createdBy: j['created_by'] as String?,
+  );
 
   final String id;
   final String? username;
@@ -45,6 +47,10 @@ class DirectoryUser {
 
   /// 账号创建人姓名(users.created_by → 姓名批量回显;NULL = 无来源,UI 显示「—」)。
   final String? createdByName;
+
+  /// 账号创建人 id(users.created_by UUID;2026-12-07 认领/改创建人方案出参
+  /// 扩展,详情/PATCH/认领出参携带;NULL = 无源历史账号)。
+  final String? createdBy;
 }
 
 /// DirectoryUsersPageOut(分页包装;total=同条件 count 不含 limit/offset)。
@@ -77,6 +83,7 @@ class DirectoryUserCreated extends DirectoryUser {
     super.resignedAt,
     super.loginLocked,
     super.createdByName,
+    super.createdBy,
     required this.temporaryPassword,
   });
 
@@ -92,6 +99,7 @@ class DirectoryUserCreated extends DirectoryUser {
         resignedAt: j['resigned_at'] as String?,
         loginLocked: (j['login_locked'] ?? false) as bool,
         createdByName: j['created_by_name'] as String?,
+        createdBy: j['created_by'] as String?,
         temporaryPassword: (j['temporary_password'] ?? '') as String,
       );
 
@@ -111,6 +119,7 @@ class DirectoryUserDetail extends DirectoryUser {
     super.resignedAt,
     super.loginLocked,
     super.createdByName,
+    super.createdBy,
     required this.groupIds,
     required this.groupNames,
   });
@@ -127,7 +136,10 @@ class DirectoryUserDetail extends DirectoryUser {
         resignedAt: j['resigned_at'] as String?,
         loginLocked: (j['login_locked'] ?? false) as bool,
         createdByName: j['created_by_name'] as String?,
-        groupIds: ((j['group_ids'] ?? const []) as List).map((e) => e as String).toList(),
+        createdBy: j['created_by'] as String?,
+        groupIds: ((j['group_ids'] ?? const []) as List)
+            .map((e) => e as String)
+            .toList(),
         groupNames: ((j['group_names'] ?? const []) as List)
             .map((e) => e as String)
             .toList(),
@@ -155,21 +167,21 @@ class DirectoryGroup {
   });
 
   factory DirectoryGroup.fromJson(Map<String, dynamic> j) => DirectoryGroup(
-        id: j['id'] as String,
-        name: (j['name'] ?? '') as String,
-        description: j['description'] as String?,
-        memberCount: (j['member_count'] ?? 0) as int,
-        createdAt: (j['created_at'] ?? '') as String,
-        canCreateProject: (j['can_create_project'] ?? false) as bool,
-        canDeleteProject: (j['can_delete_project'] ?? false) as bool,
-        canManageFolderTemplates:
-            (j['can_manage_folder_templates'] ?? false) as bool,
-        canCreateArtistAccount: (j['can_create_artist_account'] ?? false) as bool,
-        canDeleteFiles: (j['can_delete_files'] ?? false) as bool,
-        userCreateGroupIds: ((j['user_create_group_ids'] ?? const []) as List)
-            .map((e) => e as String)
-            .toList(),
-      );
+    id: j['id'] as String,
+    name: (j['name'] ?? '') as String,
+    description: j['description'] as String?,
+    memberCount: (j['member_count'] ?? 0) as int,
+    createdAt: (j['created_at'] ?? '') as String,
+    canCreateProject: (j['can_create_project'] ?? false) as bool,
+    canDeleteProject: (j['can_delete_project'] ?? false) as bool,
+    canManageFolderTemplates:
+        (j['can_manage_folder_templates'] ?? false) as bool,
+    canCreateArtistAccount: (j['can_create_artist_account'] ?? false) as bool,
+    canDeleteFiles: (j['can_delete_files'] ?? false) as bool,
+    userCreateGroupIds: ((j['user_create_group_ids'] ?? const []) as List)
+        .map((e) => e as String)
+        .toList(),
+  );
 
   final String id;
   final String name;
@@ -198,16 +210,87 @@ class GroupMember {
   });
 
   factory GroupMember.fromJson(Map<String, dynamic> j) => GroupMember(
-        userId: j['user_id'] as String,
-        username: j['username'] as String?,
-        name: (j['name'] ?? '') as String,
-        email: j['email'] as String?,
-        isActive: (j['is_active'] ?? false) as bool,
-      );
+    userId: j['user_id'] as String,
+    username: j['username'] as String?,
+    name: (j['name'] ?? '') as String,
+    email: j['email'] as String?,
+    isActive: (j['is_active'] ?? false) as bool,
+  );
 
   final String userId;
   final String? username;
   final String name;
   final String? email;
   final bool isActive;
+}
+
+/// ClaimStatus — 认领资格三态(2026-12-07 认领成员方案 §4.1.4;后端唯一真值,
+/// 前端只渲染不判定):claimable 可认领 / ineligible 无法认领(组越权/系统
+/// 管理员/本人/无源,D1/D2)/ alreadyClaimed 已被认领(回显当前创建人姓名)。
+enum ClaimStatus { claimable, ineligible, alreadyClaimed }
+
+/// 后端 claim_status 字符串(Literal 三态)→ 枚举;未知/缺失值回落
+/// ineligible(宁严勿宽:置灰不可点,不放行不可认领态)。
+ClaimStatus claimStatusFromJson(String? v) => switch (v) {
+  'claimable' => ClaimStatus.claimable,
+  'already_claimed' => ClaimStatus.alreadyClaimed,
+  _ => ClaimStatus.ineligible,
+};
+
+/// ClaimableUserItem(认领搜索行;is_active 不过滤——停用账号也允许认领 D3;
+/// createdByName 仅 already_claimed 回显,ineligible 恒 null 不泄露越权账号
+/// 归属,D7)。
+class ClaimableUser {
+  ClaimableUser({
+    required this.id,
+    required this.username,
+    required this.name,
+    required this.isActive,
+    required this.groupNames,
+    required this.claimStatus,
+    this.createdByName,
+  });
+
+  factory ClaimableUser.fromJson(Map<String, dynamic> j) => ClaimableUser(
+    id: j['id'] as String,
+    username: j['username'] as String?,
+    name: (j['name'] ?? '') as String,
+    isActive: (j['is_active'] ?? false) as bool,
+    groupNames: ((j['group_names'] ?? const []) as List)
+        .map((e) => e as String)
+        .toList(),
+    claimStatus: claimStatusFromJson(j['claim_status'] as String?),
+    createdByName: j['created_by_name'] as String?,
+  );
+
+  final String id;
+  final String? username;
+  final String name;
+  final bool isActive;
+
+  /// 所属组名称列表(后端按组名排序,便于组长识别)。
+  final List<String> groupNames;
+
+  /// 认领资格三态(后端判定唯一真值)。
+  final ClaimStatus claimStatus;
+
+  /// 当前创建人姓名(仅 already_claimed 回显;NULL 显示「—」)。
+  final String? createdByName;
+}
+
+/// ClaimableUsersOut(认领搜索包装;total=同条件匹配总数,> items.length 时
+/// 前端提示「仅展示前 N 条,请输入更精确关键词」)。
+class ClaimableUsersResult {
+  ClaimableUsersResult({required this.items, required this.total});
+
+  factory ClaimableUsersResult.fromJson(Map<String, dynamic> j) =>
+      ClaimableUsersResult(
+        items: ((j['items'] ?? const []) as List)
+            .map((e) => ClaimableUser.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        total: (j['total'] ?? 0) as int,
+      );
+
+  final List<ClaimableUser> items;
+  final int total;
 }

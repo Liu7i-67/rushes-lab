@@ -12,6 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 # ProjectRole Literal 定义处(permissions.py 只 import settings/openfga_sdk,无循环依赖)
 from app.services.permissions import ProjectRole
 
+# ClaimStatus 三态(member-claim,2026-12-07)定义处在 services/user_module_access
+# (与 evaluate_claim_status 同文件,搜索/认领读写共用同一口径;import 侧无循环依赖)
+from app.services.user_module_access import ClaimStatus
+
 
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -746,6 +750,9 @@ class DirectoryUserOut(BaseModel):
     # 账号创建人姓名(user-delegation,2026-11-15):列表端点按 created_by 一次
     # join 批量回显(勿 N+1);NULL(无来源,如存量未回填/创建人被删)→ 前端显示「—」
     created_by_name: str | None = None
+    # 账号创建人 id(member-claim,2026-12-07):管理员编辑弹窗回显/改创建人用;
+    # 子类(DirectoryUserDetailOut / UserCreateOut)自动继承;None = 无源
+    created_by: uuid.UUID | None = None
     # 绑定手机号(建号 username=大陆手机号自动绑定,2026-11-25):完整号回显给
     # 管理侧(编辑弹窗只读展示;列表/创建/PATCH 响应同字段,前端列表不展示)
     phone: str | None = None
@@ -784,13 +791,18 @@ class UserUpdateIn(BaseModel):
 
     name 提供则须非空;email 显式 null=清空(D6,路由以 model_fields_set
     区分「未传」与「传 null」);group_ids 全量同步终态(D3,以勾选集为准
-    diff 加/移);username 不可改(D7 建后即定)。
+    diff 加/移);username 不可改(D7 建后即定);created_by 仅系统管理员可改
+    (member-claim §4.1.5:未传=不动完全向后兼容,显式 null → 422 拒绝清空,
+    D5;非 admin 传了 → 403,路由强拦)。
     """
 
     name: str | None = Field(None, min_length=1, max_length=128)
     email: str | None = Field(None, max_length=255)
     # ≤50 上限(D9)同 UserCreateIn:路由层校验,422 带 invalid_group_ids 标识
     group_ids: list[uuid.UUID] | None = Field(None)
+    # 创建人 tri-state(member-claim 方案 §4.1.5):None(未传)= 不动;显式传
+    # 「是否传了」由路由以 model_fields_set 判定,与 email 同款
+    created_by: uuid.UUID | None = None
 
     @field_validator("name")
     @classmethod
@@ -817,6 +829,31 @@ class DirectoryUsersPageOut(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+# ─── 成员认领(2026-12-07 member-claim 方案 §4.1.4)────────────────────────────
+class ClaimableUserItem(BaseModel):
+    """认领搜索结果行;claim_status 是后端唯一真值(前端按三态渲染置灰/可点)。
+
+    created_by_name 回显防窥探(D7):already_claimed → 回显;claimable → 仅
+    调用方为系统 admin 时回显;ineligible → 一律 None(不暴露越权账号归属)。
+    """
+
+    id: uuid.UUID
+    username: str | None
+    name: str
+    is_active: bool
+    group_names: list[str]            # 所属组名称列表(按组名排序,便于组长识别)
+    claim_status: ClaimStatus         # 后端唯一真值:可认领 / 无法认领 / 已被认领
+    created_by_name: str | None = None
+
+
+class ClaimableUsersOut(BaseModel):
+    """GET /users/claimable 响应;total=同条件全量计数(前端提示「结果过多请
+    精确关键词」),items 为前 limit 条窗口。"""
+
+    items: list[ClaimableUserItem]
+    total: int
 
 
 # ─── 使用统计聚合(2026-10-27 usage-analytics,需求 §4)────────────────────────

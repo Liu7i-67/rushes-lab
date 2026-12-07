@@ -12,8 +12,10 @@ OpenFGA tuple(不再经过飞书通讯录)。
 endpoints:
   GET    /api/v1/admin/directory/users                      — 用户列表(分页 {items,total,limit,offset};+ q / is_active 筛选;login_locked[W1,仅 user 维度]仅作响应回显,非筛选参数;非 admin 只见 created_by=自己,F6)
   POST   /api/v1/admin/directory/users                      — 创建用户(临时密码 + 可选 group_ids 同时入组;建号主体在 services/user_provisioning;非 admin group_ids 须 ⊆ 授权目标组,F7)
+  GET    /api/v1/admin/directory/users/claimable            — 认领成员模糊搜索(member-claim §4.1.4;q=登录名/姓名,limit≤50;逐条 claim_status 三态;ineligible 不回显创建人,D7;⚠ 声明须在 /users/{user_id} 之前,陷阱 4)
+  POST   /api/v1/admin/directory/users/{id}/claim           — 认领成员(created_by → 当前用户;FOR UPDATE 行锁防并发抢占,陷阱 5;ineligible 403 / already_claimed 409 含最新创建人;审计 user_claimed,F8)
   GET    /api/v1/admin/directory/users/{id}                 — 用户详情(基础字段 + 所属组 ids/names 同序;非 admin 仅自建用户,F10)
-  PATCH  /api/v1/admin/directory/users/{id}                 — 编辑用户(name/email/group_ids 全量同步,D3;非 admin 仅自建用户且 group_ids ⊆ 授权目标组,§13)
+  PATCH  /api/v1/admin/directory/users/{id}                 — 编辑用户(name/email/group_ids 全量同步,D3;非 admin 仅自建用户且 group_ids ⊆ 授权目标组,§13;created_by 仅系统管理员可改,F7/D5/D6)
   POST   /api/v1/admin/directory/users/{id}/disable         — 禁用 = revoke_user_completely + is_active=false + audit(非 admin 仅自建用户,§13)
   POST   /api/v1/admin/directory/users/{id}/enable          — 启用(恢复 org 成员 tuple;非 admin 仅自建用户,§13/D10)
   POST   /api/v1/admin/directory/users/{id}/reset-password  — 重置密码(新临时密码;顺带清登录锁 W1;非 admin 仅自建用户,F9)
@@ -51,6 +53,8 @@ from app.deps import (
     require_system_admin,
 )
 from app.models import (
+    ClaimableUserItem,
+    ClaimableUsersOut,
     DirectoryUserDetailOut,
     DirectoryUserOut,
     DirectoryUsersPageOut,
@@ -67,8 +71,13 @@ from app.services.permissions import (
     is_already_exists_error,
 )
 from app.services.tokens import revoke_user_tokens
-from app.services.user_module_access import resolve_user_module_access
+from app.services.user_module_access import (
+    evaluate_claim_status,
+    resolve_claimable_creator_ids,
+    resolve_user_module_access,
+)
 from app.services.user_provisioning import add_user_to_group_audited, provision_local_user
+from app.settings import get_settings
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -208,6 +217,7 @@ async def list_directory_users(
                 is_active=u.is_active, must_change_password=u.must_change_password,
                 created_at=u.created_at, resigned_at=u.resigned_at,
                 login_locked=locked_map.get(u.id, False),
+                created_by=u.created_by,
                 created_by_name=(
                     creator_names.get(u.created_by) if u.created_by is not None else None
                 ),
@@ -292,10 +302,208 @@ async def create_directory_user(
         created_at=new_user.created_at, resigned_at=None,
         # W1:真实态单查(新号一般未锁,但 name 形态 key 跨同名用户共享,可能带出)
         login_locked=(await local_auth.users_login_locked([new_user]))[new_user.id],
+        created_by=new_user.created_by,
         created_by_name=user.name,
         # 自动绑定结果随响应回(命中=归一化号,冲突跳过=null)
         phone=new_user.phone,
         temporary_password=temp_pw,
+    )
+
+
+# ─── 成员认领(member-claim 方案 §4.1.4,F1-F6)────────────────────────────────
+# ⚠ 路由声明顺序:/users/claimable 是字面量路径,必须声明在 /users/{user_id}
+# 之前,否则 FastAPI 把 "claimable" 当 user_id:UUID 解析 → 422(方案 §2.2 陷阱 4)。
+@router.get("/users/claimable", response_model=ClaimableUsersOut)
+async def search_claimable_users(
+    q: str = Query(..., min_length=1, max_length=64,
+                   description="登录名或姓名模糊关键词(strip 后不能为空)"),
+    limit: int = Query(20, ge=1, le=50),
+    db: AsyncSession = Depends(get_db),  # noqa: B008  FastAPI DI,repo 全量同款
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008  FastAPI DI,repo 全量同款
+    permissions: PermissionsService = Depends(get_permissions),  # noqa: B008  FastAPI DI,repo 全量同款
+) -> ClaimableUsersOut:
+    """认领成员模糊搜索(F2;守门=既有用户模块弱门,F1)。
+
+    - 仅搜 username / name(ilike,不搜 email/phone,F2);空关键词(strip 后)
+      422;排序 is_active.desc → name.asc → id.asc,取前 limit 条,total=同条件
+      全量计数(前端提示「结果过多请精确关键词」);is_active 不过滤(D3:停用
+      账号照常展示与可认领)。
+    - 批量组装无 N+1:命中用户的组名/组 id(1 查)、创建人姓名(1 查)、系统
+      管理员集合(1 次 OpenFGA ListUsers,勿逐条 is_org_admin N 次 check)、
+      可认领创建人池(1 查);逐条 evaluate_claim_status —— 与 POST /claim
+      写接口共用同一判定,防读写口径漂移(方案 §4.1.2)。
+    - created_by_name 回显防窥探(D7):already_claimed → 回显;claimable → 仅
+      调用方为系统 admin 时回显;ineligible → 一律 None。
+    """
+    access = await resolve_user_module_access(db, permissions, user.id)
+    if not access.granted:
+        raise HTTPException(403, "无用户模块权限")
+    term = q.strip()
+    if not term:
+        raise HTTPException(422, "请输入登录名或姓名")
+    like = f"%{term}%"
+    conds = [or_(User.username.ilike(like), User.name.ilike(like))]
+    total = (
+        await db.execute(select(func.count()).select_from(User).where(*conds))
+    ).scalar_one()
+    res = await db.execute(
+        select(User)
+        .where(*conds)
+        .order_by(User.is_active.desc(), User.name.asc(), User.id.asc())
+        .limit(limit)
+    )
+    users = list(res.scalars().all())
+    if not users:
+        return ClaimableUsersOut(items=[], total=total)
+    user_ids = [u.id for u in users]
+    # 组名 + 组 id 一次 join 查回(group_names 按组名排序,便于组长识别)
+    gm_res = await db.execute(
+        select(GroupMembership.user_id, GroupMembership.group_id, Group.name)
+        .join(Group, Group.id == GroupMembership.group_id)
+        .where(GroupMembership.user_id.in_(user_ids))
+        .order_by(Group.name)
+    )
+    group_ids_map: dict[uuid.UUID, set[uuid.UUID]] = {}
+    group_names_map: dict[uuid.UUID, list[str]] = {}
+    for uid, gid, gname in gm_res.all():
+        group_ids_map.setdefault(uid, set()).add(gid)
+        group_names_map.setdefault(uid, []).append(gname)
+    # 创建人姓名批量回显(照 list_directory_users 的 IN 反查口径,勿 N+1)
+    creator_ids = {u.created_by for u in users if u.created_by is not None}
+    creator_names: dict[uuid.UUID, str] = {}
+    if creator_ids:
+        c_res = await db.execute(
+            select(User.id, User.name).where(User.id.in_(creator_ids))
+        )
+        creator_names = {cid: cname for cid, cname in c_res.all()}
+    # 系统管理员集合:1 次 OpenFGA ListUsers(方案 §4.1.3,优于 N 次 check)
+    admin_ids: set[uuid.UUID] = set()
+    org = await get_default_organization(db)
+    if org is not None:
+        _, tenant_key = org
+        admin_ids = {
+            uuid.UUID(aid)
+            for aid in await permissions.list_users_with_relation(
+                object_type="organization", object_id=tenant_key, relation="admin",
+            )
+        }
+    claimable_ids = await resolve_claimable_creator_ids(db, get_settings())
+    items: list[ClaimableUserItem] = []
+    for u in users:
+        decision = evaluate_claim_status(
+            operator_id=user.id, access=access, target=u,
+            target_group_ids=group_ids_map.get(u.id, set()),
+            target_is_admin=u.id in admin_ids,
+            claimable_creator_ids=claimable_ids,
+        )
+        # D7 回显口径(见 docstring):claimable 仅系统 admin 回显,其余 None
+        created_by_name: str | None = None
+        if u.created_by is not None and (
+            decision.status == "already_claimed"
+            or (decision.status == "claimable" and access.is_system_admin)
+        ):
+            created_by_name = creator_names.get(u.created_by)
+        items.append(ClaimableUserItem(
+            id=u.id, username=u.username, name=u.name, is_active=u.is_active,
+            group_names=group_names_map.get(u.id, []),
+            claim_status=decision.status, created_by_name=created_by_name,
+        ))
+    return ClaimableUsersOut(items=items, total=total)
+
+
+@router.post("/users/{user_id}/claim", response_model=DirectoryUserOut)
+async def claim_directory_user(
+    user_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008  FastAPI DI,repo 全量同款
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008  FastAPI DI,repo 全量同款
+    permissions: PermissionsService = Depends(get_permissions),  # noqa: B008  FastAPI DI,repo 全量同款
+    audit: AuditService = Depends(get_audit),  # noqa: B008  FastAPI DI,repo 全量同款
+    local_auth: LocalAuthService = Depends(get_local_auth),  # noqa: B008  FastAPI DI,repo 全量同款
+) -> DirectoryUserOut:
+    """认领成员(F5):users.created_by → 当前用户,立即获得查看/编辑/停用/重置权限。
+
+    并发抢占(TOCTOU,方案 §2.2 陷阱 5):事务内 SELECT ... FOR UPDATE 行锁加载
+    目标,锁下调同一 evaluate_claim_status —— already_claimed 时 409 文案里的
+    创建人姓名查的是锁下最新值,天然覆盖「刚被并发抢先」场景(F6)。
+    ineligible → 403「你无法认领该成员」(组越权 / 系统管理员 / 本人 / 无源不可
+    认领);already_claimed → 409(含最新创建人姓名);成功 commit 后写
+    user_claimed 审计(audit.write 自带独立 commit,勿重复;F8)。
+    """
+    access = await resolve_user_module_access(db, permissions, user.id)
+    if not access.granted:
+        raise HTTPException(403, "无用户模块权限")
+    # 行锁加载(防双组长并发认领互相覆盖;404 口径与其余用户端点一致)
+    target = (
+        await db.execute(select(User).where(User.id == user_id).with_for_update())
+    ).scalar_one_or_none()
+    if target is None:
+        raise HTTPException(404, f"user_not_found:{user_id}")
+    # 目标所属组 ids(组被删由 FK CASCADE 保证无孤儿行,与 resolve 同口径)
+    g_res = await db.execute(
+        select(GroupMembership.group_id).where(GroupMembership.user_id == user_id)
+    )
+    target_group_ids: set[uuid.UUID] = set(g_res.scalars().all())
+    # 目标是否系统管理员:FGA 管理员集合 1 次 ListUsers(方案 §4.1.3)
+    target_is_admin = False
+    org = await get_default_organization(db)
+    if org is not None:
+        _, tenant_key = org
+        admin_ids = await permissions.list_users_with_relation(
+            object_type="organization", object_id=tenant_key, relation="admin",
+        )
+        target_is_admin = str(user_id) in admin_ids
+    claimable_ids = await resolve_claimable_creator_ids(db, get_settings())
+    decision = evaluate_claim_status(
+        operator_id=user.id, access=access, target=target,
+        target_group_ids=target_group_ids, target_is_admin=target_is_admin,
+        claimable_creator_ids=claimable_ids,
+    )
+    if decision.status == "ineligible":
+        raise HTTPException(403, "你无法认领该成员")
+    if decision.status == "already_claimed":
+        # 行锁下读到的 created_by 即最新归属:并发被抢先时 409 文案带抢先者姓名
+        current_creator_name: str | None = None
+        if target.created_by is not None:
+            current_creator_name = (
+                await db.execute(select(User.name).where(User.id == target.created_by))
+            ).scalar_one_or_none()
+        raise HTTPException(
+            409, f"该成员已被认领(当前创建人:{current_creator_name or '—'})",
+        )
+    old_created_by = target.created_by
+    old_created_by_name: str | None = None
+    if old_created_by is not None:
+        old_created_by_name = (
+            await db.execute(select(User.name).where(User.id == old_created_by))
+        ).scalar_one_or_none()
+    target.created_by = user.id
+    await db.commit()
+    await audit.write(
+        event_type="user_claimed",
+        actor_user_id=user.id,
+        details={
+            "user_id": str(user_id), "username": target.username,
+            "name": target.name,
+            "old_created_by": str(old_created_by) if old_created_by is not None else None,
+            "old_created_by_name": old_created_by_name,
+            "new_created_by": str(user.id),
+            "new_created_by_name": user.name,
+        },
+        request_ip=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
+    log.info("user claimed id=%s by claimer=%s old_created_by=%s",
+             user_id, user.id, old_created_by)
+    return DirectoryUserOut(
+        id=target.id, username=target.username, name=target.name,
+        email=target.email, is_active=target.is_active,
+        must_change_password=target.must_change_password,
+        created_at=target.created_at, resigned_at=target.resigned_at,
+        login_locked=(await local_auth.users_login_locked([target]))[target.id],
+        created_by=target.created_by,
+        created_by_name=user.name,
+        phone=target.phone,
     )
 
 
@@ -340,6 +548,7 @@ async def get_directory_user(
         must_change_password=target.must_change_password,
         created_at=target.created_at, resigned_at=target.resigned_at,
         login_locked=(await local_auth.users_login_locked([target]))[target.id],
+        created_by=target.created_by,
         created_by_name=creator_name,
         phone=target.phone,
         group_ids=[g.id for _gm, g in rows],
@@ -369,6 +578,9 @@ async def update_directory_user(
     422,与建号端点同款 invalid_group_ids marker+括注);全量同步语义不变 ——
     自建用户当前持有的越界组(如 admin 后加的)随本次同步移除,以提交终态为准;
     审计事件仍 user_updated(actor 已天然区分身份)。
+    member-claim(2026-12-07 §4.1.5):created_by 仅系统管理员可改(未传=不动,
+    非 admin 传了 403 / null·本人·不存在·已停用 422),变更记入
+    changes.created_by(old/new 含姓名,F9)。
     """
     access = await resolve_user_module_access(db, permissions, user.id)
     if not access.granted:
@@ -397,6 +609,41 @@ async def update_directory_user(
 
     # name / email:email 显式 null=清空(D6),以 model_fields_set 区分「未传」
     changes: dict[str, object] = {}
+    # created_by 仅系统管理员可改(member-claim 方案 §4.1.5):「未传=不动」完全
+    # 向后兼容(model_fields_set 判定,与 email 同款);非 admin 传了 → 403(值
+    # 相同也拒,杜绝非管理员绕过前端探测/篡改);显式 null → 422(D5 不允许清空);
+    # 新创建人=目标本人 / 不存在 / 已停用 → 422。全部校验在 commit 前,与组 id
+    # 校验同事务保证整次 PATCH 原子性;实际变更才记 changes["created_by"]
+    # (D6 与 name/email/groups 同构,未改不产生 diff)
+    if "created_by" in payload.model_fields_set:
+        if not access.is_system_admin:
+            raise HTTPException(403, "仅系统管理员可修改账号创建人")
+        if payload.created_by is None:
+            raise HTTPException(422, "创建人不能为空")
+        if payload.created_by == target.id:
+            raise HTTPException(422, "不能将账号创建人设为该用户本人")
+        if payload.created_by != target.created_by:
+            new_creator = await db.get(User, payload.created_by)
+            if new_creator is None:
+                raise HTTPException(
+                    422, f"invalid_created_by:创建人不存在({payload.created_by})",
+                )
+            if not new_creator.is_active:
+                raise HTTPException(422, "不能将已停用用户设为创建人")
+            old_creator_name: str | None = None
+            if target.created_by is not None:
+                old_creator_name = (
+                    await db.execute(
+                        select(User.name).where(User.id == target.created_by)
+                    )
+                ).scalar_one_or_none()
+            changes["created_by"] = {
+                "old": str(target.created_by) if target.created_by is not None else None,
+                "new": str(payload.created_by),
+                "old_name": old_creator_name,
+                "new_name": new_creator.name,
+            }
+            target.created_by = payload.created_by
     if payload.name is not None and payload.name != target.name:
         changes["name"] = {"old": target.name, "new": payload.name}
         target.name = payload.name
@@ -444,7 +691,8 @@ async def update_directory_user(
     )
     log.info("user updated id=%s by admin=%s added=%d removed=%d",
              user_id, user.id, len(groups_added), len(groups_removed))
-    # created_by_name 回显:created_by 不随编辑变更,单查姓名(NULL → None)
+    # created_by_name 回显:commit 后按最新 created_by 单查姓名(NULL → None;
+    # created_by 随本次编辑变更时回显的自然是新创建人)
     creator_name: str | None = None
     if target.created_by is not None:
         creator_name = (
@@ -456,6 +704,7 @@ async def update_directory_user(
         must_change_password=target.must_change_password,
         created_at=target.created_at, resigned_at=target.resigned_at,
         login_locked=(await local_auth.users_login_locked([target]))[target.id],
+        created_by=target.created_by,
         created_by_name=creator_name,
         phone=target.phone,
     )

@@ -25,6 +25,7 @@ import type {
   BaiduReviveOut,
   BaiduTaskFilesPage,
   BaiduTasksPage,
+  ClaimableUsersOut,
   CreateProjectBody,
   DirectoryGroup,
   DirectoryGroupMember,
@@ -868,6 +869,38 @@ export const useUnlockUser = () => {
         was_locked: boolean;
       }>(`/api/v1/admin/directory/users/${userId}/unlock`)).data,
     onSuccess: () => qc.invalidateQueries({ queryKey: ['directory-users'] }),
+  });
+};
+
+// ─── 成员认领(2026-12-07 方案 F1-F6;docs/qdev/2026-12-07-member-claim-and-audit-search.md)──
+/** GET /admin/directory/users/claimable — 认领成员模糊搜索(F2,仅按 username/name 匹配)。
+ *  params 传 null = 未查询初始态(不取数):认领弹窗由「点击查询/回车」置 submittedQ
+ *  后才传参,严禁每敲一字发请求;重查同词(认领成功 / 409 并发抢占后)由调用层 refetch。 */
+export const useClaimableUsers = (params: { q: string; limit?: number } | null) =>
+  useQuery({
+    queryKey: ['claimable-users', params],
+    queryFn: async () =>
+      (await http.get<ClaimableUsersOut>('/api/v1/admin/directory/users/claimable', {
+        params: params ?? {},
+      })).data,
+    enabled: params !== null,
+    placeholderData: keepPreviousData,
+  });
+
+/** POST /admin/directory/users/{user_id}/claim — 执行认领(created_by → 当前用户,F5)。
+ *  成功失效主列表与详情缓存(主列表自动出现该成员);toast 归页面层(照 useUnlockUser
+ *  惯例),409 并发抢占提示 + 搜索结果重查由 ClaimMemberModal 处理。 */
+export const useClaimMember = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (userId: string) =>
+      (await http.post<DirectoryUser>(
+        `/api/v1/admin/directory/users/${userId}/claim`,
+      )).data,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['directory-users'] });
+      qc.invalidateQueries({ queryKey: ['directory-user'] });
+    },
   });
 };
 
