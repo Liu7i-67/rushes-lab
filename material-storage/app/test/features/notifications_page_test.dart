@@ -1,5 +1,7 @@
 /// 通知中心单测(功能点 2/5):未读金点/kind 徽标/页头未读数/全部已读/
 /// 白名单跳转三分支/标已读+红点联动/分页自动加载/空态。
+/// ios-badge-sync(2026-12-07):读写口改走 syncUnreadCount 后桌面角标
+/// 随操作即时同步(注入 badgeSync 收集,进页对账→单条已读→全部已读序列)。
 library;
 
 import 'package:flutter/material.dart';
@@ -316,4 +318,59 @@ void main() {
       findsOneWidget,
     );
   });
+
+  group(
+    '桌面角标同步(ios-badge-sync:_reload/_markRead/_markAll 走 syncUnreadCount)',
+    () {
+      testWidgets('进页对账 2 → 单条已读 1 → 全部已读 0(badgeSync 序列 2→1→0)', (
+        tester,
+      ) async {
+        final api = installFakeApi();
+        addTearDown(() => session.api = null);
+        api.notifications.listStaged = NotificationsList(
+          items: [notificationOf('n1'), notificationOf('n2')],
+          total: 2,
+          unreadCount: 2,
+        );
+        final synced = <int>[];
+        final poller = UnreadPoller(
+          sessionOverride: Session(),
+          api: api,
+          badgeSync: (n) async => synced.add(n),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NotificationsPage(poller: poller),
+            routes: {'/approvals': (_) => const Scaffold(body: Text('审批中心T'))},
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('2 条未读'), findsOneWidget);
+        expect(synced, [2], reason: '_reload 对账:进页即同步桌面角标 2');
+
+        // 点第 1 条未读行:跳审批中心 + 即时标已读
+        await tester.tap(find.text('标题n1'));
+        await tester.pumpAndSettle();
+        expect(api.notifications.markReadCalls.single.ids, ['n1']);
+        expect(synced, [2, 1], reason: '_markRead 即时同步 1(不等轮询)');
+
+        // 弹回通知页再点「全部已读」
+        tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+        await tester.pumpAndSettle();
+        expect(find.text('1 条未读'), findsOneWidget, reason: '弹回后仍剩 1 条未读');
+        await tester.tap(find.widgetWithText(TextButton, '全部已读'));
+        await tester.pumpAndSettle();
+        expect(api.notifications.markReadCalls.last.all, isTrue);
+        expect(
+          synced,
+          [2, 1, 0, 0],
+          reason:
+              '_markAll 即时清 0,随后 _reload 再对账 0'
+              '(0==0 不短路,重复下发 = 每次都强制对齐 OS 角标)',
+        );
+        expect(poller.unreadCount, 0);
+      });
+    },
+  );
 }

@@ -119,6 +119,22 @@ class PushBridge {
       _reportToken();
     } else {
       _deleteReportedToken();
+      // 登出/401 清会话:桌面角标一并清零(2026-12-07 角标同步链),防残留
+      // 前账号未读角标(登出后 App 内不再轮询对账,只能此处显式清)。
+      setBadgeCount(0).ignore();
+    }
+  }
+
+  /// 同步 iOS 桌面应用图标角标(0 = 清除)。非 iOS 静默 no-op;失败只记日志。
+  /// 不做同值缓存跳过:OS 角标可能在休眠期被 APNs 修改或残留历史旧值,
+  /// 每次服务端对账 / 已读 / 登出均应强制向系统对齐。
+  Future<void> setBadgeCount(int count) async {
+    if (!supported) return;
+    final n = count < 0 ? 0 : count;
+    try {
+      await _ch.invokeMethod<void>('setBadgeCount', {'count': n});
+    } catch (e) {
+      AppLog.error('push_bridge', 'setBadgeCount($n) 失败(忽略)', e);
     }
   }
 

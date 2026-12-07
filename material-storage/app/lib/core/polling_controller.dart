@@ -17,6 +17,7 @@ import 'api/ms_api.dart';
 import '../models/notification.dart' show NotificationItem;
 import '../services/message_foreground.dart' show MessageForeground;
 import '../services/notifier.dart' show Notifier;
+import '../services/push_bridge.dart' show PushBridge;
 import 'session.dart';
 
 abstract class PollingController extends ChangeNotifier
@@ -124,8 +125,12 @@ abstract class PollingController extends ChangeNotifier
 /// 登出/进后台停轮即复位三态。60s/项目去重由服务端承担,客户端按 id 防重。
 class UnreadPoller extends PollingController {
   /// [sessionOverride] 仅供测试注入隔离实例;生产恒绑全局 [session]。
-  UnreadPoller({Session? sessionOverride, this.api, this.uploadAlertSink})
-    : _session = sessionOverride ?? session;
+  UnreadPoller({
+    Session? sessionOverride,
+    this.api,
+    this.uploadAlertSink,
+    this.badgeSync,
+  }) : _session = sessionOverride ?? session;
 
   final Session _session;
 
@@ -135,6 +140,10 @@ class UnreadPoller extends PollingController {
   /// 上传提醒横幅出口注入点(测试收集断言用,零平台通道);
   /// null = [Notifier.I.sendUploadAlert](真实插件通道)。
   final Future<void> Function(String title, String body)? uploadAlertSink;
+
+  /// 桌面角标同步注入口(测试收集断言用,零平台通道);
+  /// null = [PushBridge.I.setBadgeCount](仅 iOS 生效,其他平台 no-op)。
+  final Future<void> Function(int count)? badgeSync;
 
   int _unreadCount = 0;
 
@@ -153,6 +162,24 @@ class UnreadPoller extends PollingController {
     if (v == _unreadCount) return;
     _unreadCount = v;
     notifyListeners();
+  }
+
+  /// 服务端对账 / 已读操作统一写口:更新应用内未读数(变化时通知 UI)并无条件
+  /// 同步 iOS 桌面角标(不因 0==0 短路,兜底历史残留或休眠期 APNs 漂移)。
+  /// 注意:stop() 进后台只复位内存 unreadCount,严禁调本方法(防后台误清角标)。
+  void syncUnreadCount(int v) {
+    final n = v < 0 ? 0 : v;
+    unreadCount = n;
+    _syncBadge(n);
+  }
+
+  void _syncBadge(int count) {
+    final sink = badgeSync;
+    if (sink != null) {
+      sink(count).ignore();
+    } else {
+      PushBridge.I.setBadgeCount(count).ignore();
+    }
   }
 
   @override
@@ -180,8 +207,12 @@ class UnreadPoller extends PollingController {
     // silent:未读数轮询失败由下一拍自愈,不触发全局报错页(30s 连环失败
     // 会让 3s 冷却窗形同虚设,D6 初衷失效)。
     final list = await api.notifications.list(limit: 1, silent: true);
+    // 在途拍竞态守卫:HTTP 在途期间若已被 stop(登出/401/切后台),晚到的旧拍
+    // 整拍丢弃 —— 防旧账号未读数重新写回内存并下发桌面角标(登出后角标残留
+    // 旧账号未读数直到下次登录);stop() 已复位内存,跳过整拍不损 UI。
+    if (!_active) return;
     final prev = _unreadCount;
-    unreadCount = list.unreadCount; // 既有 badge 行为零变化
+    syncUnreadCount(list.unreadCount); // UI badge 行为零变化;桌面角标无条件对账
     final cold = _coldTick;
     _coldTick = false;
     if (list.unreadCount <= prev) {

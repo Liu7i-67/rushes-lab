@@ -51,7 +51,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
         _data = r;
         _error = null;
       });
-      _poller.unreadCount = r.unreadCount; // 与全局 badge 对账
+      _poller.syncUnreadCount(r.unreadCount); // 与全局 badge 对账并同步桌面角标
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = errorMessage(e, '通知加载失败'));
@@ -81,7 +81,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
         );
         _loadingMore = false;
       });
-      _poller.unreadCount = r.unreadCount;
+      _poller.syncUnreadCount(r.unreadCount);
     } catch (e) {
       if (mounted) {
         setState(() => _loadingMore = false);
@@ -99,7 +99,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
     setState(() => _markingAll = true);
     try {
       await session.api!.notifications.markRead(all: true);
-      _poller.unreadCount = 0; // 红点即时更新
+      _poller.syncUnreadCount(0); // 红点即时更新并清桌面角标
       await _reload();
     } catch (_) {} // 失败保静默:列表仍在,红点由下轮轮询纠正
     if (mounted) setState(() => _markingAll = false);
@@ -132,10 +132,9 @@ class _NotificationsPageState extends State<NotificationsPage> {
           unreadCount: unread,
         );
       }
-      _poller.unreadCount = (_poller.unreadCount - 1).clamp(
-        0,
-        1 << 30,
-      ); // 红点即时减一
+      _poller.syncUnreadCount(
+        (_poller.unreadCount - 1).clamp(0, 1 << 30),
+      ); // 红点即时减一并同步桌面角标
       if (mounted) setState(() {});
     } catch (_) {}
   }

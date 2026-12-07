@@ -64,6 +64,23 @@ final class PushBridge {
             result(granted)
           }
         }
+      case "setBadgeCount":
+        let raw = (call.arguments as? [String: Any])?["count"] as? Int ?? 0
+        let count = max(0, raw)
+        if #available(iOS 16.0, *) {
+          UNUserNotificationCenter.current().setBadgeCount(count) { error in
+            if let error {
+              NSLog("APNs setBadgeCount(\(count)) fail: \(error.localizedDescription)")
+            }
+            // FlutterResult 必须在主线程回调;失败只记日志不抛错(best-effort)
+            DispatchQueue.main.async { result(nil) }
+          }
+        } else {
+          DispatchQueue.main.async {
+            UIApplication.shared.applicationIconBadgeNumber = count
+            result(nil)
+          }
+        }
       default:
         result(FlutterMethodNotImplemented)
       }
