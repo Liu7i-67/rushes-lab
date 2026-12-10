@@ -393,6 +393,25 @@ export interface SearchResult extends Asset {
   project_name: string;
 }
 
+/** GET /api/v1/folders/search 结果行(PC 网盘化重构 §5.2/§5.4 第 11 条;镜像后端
+ *  FolderSearchResultOut):文件夹名 pg_trgm 命中 + 完整路径面包屑(向上递归 CTE
+ *  回溯,path_names[0] 为一级文件夹) + 直属活跃文件计数。后端已按 can_view 过滤,
+ *  且对「敏感夹祖先链不可见」的历史孤儿条目整条剔除(零泄露)。 */
+export interface FolderSearchResult {
+  id: string;
+  project_id: string;
+  project_name: string;
+  parent_folder_id: string | null;
+  name: string;
+  is_sensitive: boolean;
+  /** 从一级文件夹到自身的名称链,如 ["2026拍摄", "精修"](与 path_ids 一一对应)。 */
+  path_names: string[];
+  path_ids: string[];
+  direct_file_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 /** 回收站列表 = items 分页窗口(上限 500)+ total 全量计数(角标/清空提示用)。*/
 export interface TrashAssets {
   items: Asset[];

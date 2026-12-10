@@ -6,6 +6,9 @@ endpoints:
   GET    /api/v1/folders?project_id=...           — 列表 user 可见的 folder
                                                     (普通 folder by project member +
                                                      sensitive_folder by list_objects can_view)
+  GET    /api/v1/folders/search                   — 全局按名称搜索 folder(2026-12-10 PC
+                                                    方案 §5.2;路径回溯 + 孤儿守门;
+                                                    声明须先于 /{folder_id})
   GET    /api/v1/folders/{id}                     — 单条(can_view)
   PATCH  /api/v1/folders/{id}                     — 改名 / 移动(W4/W5;普通夹 can_upload、
                                                     sensitive 夹 can_admin;reparent 额外
@@ -17,16 +20,25 @@ endpoints:
                                                     file_deleter且can_view / sensitive 夹 can_admin)
   POST   /api/v1/folders/{id}/invite              — sensitive_folder 邀请(can_admin only)
   DELETE /api/v1/folders/{id}/invite/user/{uid}   — 撤销(can_admin only)
+  POST   /api/v1/folders/archive-download-link    — 整夹/混合多选打包 ZIP 创建/轮询
+                                                    (2026-12-10 PC 方案 §5.3 第 10 条;
+                                                    字面量路径,无 POST /{folder_id}
+                                                    路由,无遮蔽冲突)
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
+import json
 import logging
+import time
 import uuid
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from sqlalchemy import ColumnElement, func, or_, select, text, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,9 +50,27 @@ from app.deps import (
     get_current_user,
     get_is_system_admin,
     get_permissions,
+    get_presign,
     get_request_context,
 )
-from app.models import FolderCreateIn, FolderInviteIn, FolderOut, FolderUpdateIn
+from app.models import (
+    FolderCreateIn,
+    FolderInviteIn,
+    FolderOut,
+    FolderSearchResultOut,
+    FolderUpdateIn,
+)
+# 与 assets.search_assets 的 ILIKE 转义严格同款(仓库先例:share.py 跨 router import)
+from app.routers.assets import _escape_like, attachment_content_disposition
+from app.services.archive_download import (
+    ArchiveDownloadLinkIn,
+    ArchiveDownloadLinkOut,
+    _expand_archive_targets,
+    archive_manifest_payload,
+    archive_out_from_record,
+    archive_record_payload,
+    canonical_archive_selection,
+)
 from app.services.audit import AuditService
 from app.services.folder_chain import (
     FolderChainError,
@@ -50,7 +80,21 @@ from app.services.folder_chain import (
 from app.services.notifications import run_notify_folder_invite_bg
 from app.services.org import user_is_org_file_deleter
 from app.services.permissions import PermissionsService, is_already_exists_error
+from app.services.presign import PresignService, request_base_from
 from app.services.subject_names import resolve_subject_names
+from app.workers.batch_download import (
+    BATCH_URL_TTL,
+    JOB_RECORD_TTL,
+    acquire_batch_locks,
+    batch_active_key,
+    batch_fail_key,
+    batch_job_record_key,
+    batch_keygate_key,
+    batch_manifest_key,
+    batch_object_key,
+    compute_archive_key,
+    release_batch_locks,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -608,6 +652,167 @@ async def list_folders(
         item.direct_file_count = direct.get(r.id, 0)
         out.append(item)
     return out
+
+
+# ─── 全局文件夹搜索(2026-12-10 PC 方案 §5.2 第 5 条)──────────────────────────
+# ⚠️ 本路由必须声明在 @router.get("/{folder_id}") 之前,否则 "search" 会被
+# 解析为 UUID 路径参数返回 422(与 assets router 的 /search 同款约定)
+@router.get("/search", response_model=list[FolderSearchResultOut])
+async def search_folders(
+    q: str = Query(..., min_length=1, max_length=200),
+    # FastAPI DI — deps.py 同款注释惯例(裸 B008 豁免,ruff 计数不高于基线)
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+    permissions: PermissionsService = Depends(get_permissions),  # noqa: B008
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008
+    is_system_admin: bool = Depends(get_is_system_admin),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> list[FolderSearchResultOut]:
+    """跨项目按名称搜文件夹(前端 /search 页 + ⌘K 命令面板)。
+
+    权限边界(与 GET /assets/search 的 search_assets 严格同口径):
+    - 系统 admin 直通(仅过滤 Project.deleted_at);
+    - 普通 user:list_objects(can_view) 的 folder + sensitive_folder 并集
+      public 项目非敏感夹;sensitive 夹只认 list_objects 可达集合,存在性零泄露;
+      集合为空直接返回 [](不跑 SQL)。
+    - 孤儿守门:历史「敏感夹下嵌套普通子夹」的 FGA 断链孤儿 —— 命中夹对
+      非 admin 而言 SQL 可查到(public 项目普通子夹),但其祖先链上有未授权
+      敏感夹 → 该条结果丢弃(防 public 项目侧信道泄露敏感子树的存在)。
+
+    路径构建:对命中夹(≤limit 条)用 WITH RECURSIVE 沿 parent_folder_id 向上
+    追溯(depth < 64 止环),Python 侧再以 seen 集合二次防环,产出自一级夹至
+    命中夹的正序 path_names / path_ids;direct_file_count 一条 GROUP BY 回填
+    (活跃文件口径,deleted_at IS NULL,与 list_folders 的 direct 同款)。
+    """
+    q = q.strip()
+    if not q:
+        raise HTTPException(400, "q 不能为空")
+    pattern = f"%{_escape_like(q)}%"
+
+    # ── 1) 权限集合构建(同口径 assets.py:944-966)────────────────────────────
+    # ColumnElement[bool]:系统 admin 直通 = 恒 true;否则 folder_id IN 可达集合
+    folder_filter: ColumnElement[bool] = true()
+    allowed_sensitive: set[uuid.UUID] = set()
+    if not is_system_admin:
+        folder_ids: list[uuid.UUID] = []
+        for obj_type in ("folder", "sensitive_folder"):
+            ids_str = await permissions.list_objects(
+                user_subject=user.subject, relation="can_view", object_type=obj_type,
+            )
+            obj_ids = [uuid.UUID(s) for s in ids_str]
+            folder_ids.extend(obj_ids)
+            if obj_type == "sensitive_folder":
+                allowed_sensitive = set(obj_ids)  # 孤儿守门用:已授权敏感夹集合
+        # public 项目非敏感 folder 对组织内可浏览(与 search_assets 同语义);
+        # sensitive folder 不在此列 —— 仍只走 list_objects(can_view)
+        public_rows = await db.execute(
+            select(Folder.id)
+            .join(Project, Folder.project_id == Project.id)
+            .where(
+                Project.visibility == "public",
+                Project.deleted_at.is_(None),
+                Folder.is_sensitive.is_(False),
+            )
+        )
+        folder_ids.extend(public_rows.scalars().all())
+        folder_ids = list({*folder_ids})  # 去重
+        if not folder_ids:
+            return []  # 无可达 folder → 结果必为空,不跑 SQL
+        folder_filter = Folder.id.in_(folder_ids)
+
+    # ── 2) 主查询:JOIN projects 强制未删除;updated_at DESC, id DESC 稳定序 ──
+    stmt = (
+        select(Folder, Project.name)
+        .join(Project, Folder.project_id == Project.id)
+        .where(
+            Project.deleted_at.is_(None),
+            folder_filter,
+            Folder.name.ilike(pattern, escape="\\"),
+        )
+        .order_by(Folder.updated_at.desc(), Folder.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    hits = (await db.execute(stmt)).all()
+
+    # ── 3) WITH RECURSIVE 向上回溯(depth<64 止环;命中夹自身也在 anc 中)──────
+    matched_ids = [row[0].id for row in hits]
+    anc_map: dict[uuid.UUID, tuple[uuid.UUID | None, str, bool]] = {}
+    if matched_ids:
+        anc_sql = text(
+            "WITH RECURSIVE anc(id, parent_folder_id, name, is_sensitive, depth) AS ("
+            "  SELECT id, parent_folder_id, name, is_sensitive, 0 FROM folders"
+            "  WHERE id = ANY(:matched_ids)"
+            "  UNION ALL"
+            "  SELECT f.id, f.parent_folder_id, f.name, f.is_sensitive, a.depth + 1"
+            "  FROM folders f JOIN anc a ON f.id = a.parent_folder_id"
+            "  WHERE a.depth < 64"
+            ") SELECT DISTINCT id, parent_folder_id, name, is_sensitive FROM anc"
+        )
+        for rid, parent_id, name, is_sens in (await db.execute(
+            anc_sql, {"matched_ids": matched_ids},
+        )).all():
+            anc_map[rid] = (parent_id, name, is_sens)
+
+    kept: list[tuple[Folder, str, list[uuid.UUID], list[str]]] = []
+    dropped_orphans = 0
+    for row in hits:
+        folder, project_name = row
+        # 迭代向上回溯(seen 集合二次防环,DB CTE depth<64 之外的双保险)
+        chain: list[tuple[uuid.UUID, str, bool]] = []
+        seen: set[uuid.UUID] = set()
+        cur: uuid.UUID | None = folder.id
+        while cur is not None and cur not in seen and cur in anc_map:
+            seen.add(cur)
+            parent_id, name, is_sens = anc_map[cur]
+            chain.append((cur, name, is_sens))
+            cur = parent_id
+        # 孤儿守门:非系统 admin 且回溯链上出现「敏感祖先且未授权」→ 丢弃该条
+        # (chain[0] 是命中夹自身,不入守门 —— 敏感夹本身已由可达集合过滤)
+        if not is_system_admin and any(
+            rid != folder.id and sens and rid not in allowed_sensitive
+            for rid, _n, sens in chain
+        ):
+            dropped_orphans += 1
+            continue
+        kept.append((
+            folder, project_name,
+            [rid for rid, _n, _s in reversed(chain)],
+            [name for _i, name, _s in reversed(chain)],
+        ))
+    if dropped_orphans:
+        log.warning("folder search dropped %d fga-orphan hits user=%s q=%r",
+                    dropped_orphans, user.subject, q)
+
+    # ── 4) 直属活跃文件计数(一条 GROUP BY 回填;软删不计,同 list_folders)─────
+    direct: dict[uuid.UUID, int] = {}
+    if kept:
+        rows = await db.execute(
+            select(Asset.folder_id, func.count())
+            .where(
+                Asset.folder_id.in_([f.id for f, _pn, _pi, _pns in kept]),
+                Asset.deleted_at.is_(None),
+            )
+            .group_by(Asset.folder_id)
+        )
+        direct = {fid: cnt for fid, cnt in rows.all()}
+
+    return [
+        FolderSearchResultOut(
+            id=folder.id,
+            project_id=folder.project_id,
+            project_name=project_name,
+            parent_folder_id=folder.parent_folder_id,
+            name=folder.name,
+            is_sensitive=folder.is_sensitive,
+            path_names=path_names,
+            path_ids=path_ids,
+            direct_file_count=direct.get(folder.id, 0),
+            created_at=folder.created_at,
+            updated_at=folder.updated_at,
+        )
+        for folder, project_name, path_ids, path_names in kept
+    ]
 
 
 @router.get("/{folder_id}", response_model=FolderOut)
@@ -1267,4 +1472,291 @@ async def remove_folder_grant(
         actor_user_id=user_id, target_project_id=folder.project_id,
         details={"folder_id": str(folder_id), "subject": subject, "level": level},
         **ctx,
+    )
+
+
+# ─── 整夹/混合多选打包 ZIP(2026-12-10 PC 方案 §5.3 第 10 条)────────────────────
+# 六步机制与 assets.batch-download-link 严格同构:端点职责只有校验 + head 探测 +
+# enqueue(亚秒级),展开/分层 FGA/上限校验在 services.archive_download
+# (_expand_archive_targets),重活在 worker generate_archive_download_zip。
+# 路由位置:POST 字面量单段路径;本 router 无裸 `POST /{folder_id}`,无遮蔽冲突。
+_archive_epoch_seq = itertools.count()   # enqueue _job_id 进程内序号(同 assets.py)
+
+
+async def _archive_head(
+    presign: PresignService, bucket: str, obj_key: str,
+) -> dict[str, Any] | None:
+    """head 探测缓存包(同步 boto3 按铁律 asyncio.to_thread;缺失/异常 = miss)。"""
+    try:
+        return await asyncio.to_thread(presign.head_object, bucket, obj_key)
+    except Exception as e:
+        log.info("archive zip head miss bucket=%s key=%s err=%s", bucket, obj_key, e)
+        return None
+
+
+async def _archive_ready(
+    presign: PresignService,
+    audit: AuditService,
+    request: Request,
+    user: CurrentUser,
+    ctx: dict[str, Any],
+    bucket: str,
+    key: str,
+    age_s: float,
+    record: dict[str, Any],
+    as_attachment: bool,
+) -> ArchiveDownloadLinkOut:
+    """缓存命中签发:URL 有效期 = 剩余寿命收缩(重签满额会造出「URL 还活着、对象
+    已被清」的断流尾窗);审计写单条聚合事件(照 assets._batch_ready 模式,
+    details 含 kind: "archive_zip" / folder_ids / asset_count)。"""
+    obj_key = batch_object_key(key)
+    ttl = max(1, min(BATCH_URL_TTL, BATCH_URL_TTL - int(age_s)))
+    filename = str(record.get("filename") or "")
+    disposition = attachment_content_disposition(filename) if as_attachment else None
+    url = presign.sign_get_url(
+        bucket, obj_key, ttl,
+        response_content_disposition=disposition,
+        request_base=request_base_from(request),
+    )
+    sig = record.get("selection_sig") or {}
+    await audit.signed_url_issued(
+        actor_user_id=user.id,
+        target_minio_key=obj_key,
+        details={
+            "expires_in_seconds": ttl,
+            "kind": "archive_zip",
+            "folder_ids": [str(f) for f in (sig.get("f") or [])],
+            "asset_count": int(
+                record.get("total_files") or len(record.get("entries") or [])
+            ),
+        },
+        **ctx,
+    )
+    out = archive_out_from_record("ready", key, record)
+    out.url = url
+    out.expires_in = ttl
+    return out
+
+
+async def _archive_dispatch(
+    redis: Any,
+    pool: Any,
+    user_id: str,
+    key: str,
+    bucket: str,
+    record: dict[str, Any],
+    *,
+    retry: bool,
+) -> ArchiveDownloadLinkOut:
+    """miss → 入队(锁即去重闸),与 assets._batch_dispatch 同构;差异:归档 job
+    只认 `batchzip:manifest:{key}` 清单 → 入队前确保 manifest 存在(过期用作业
+    记录里的 entries/empty_dirs 重建,manifest 内容是 key 的函数,幂等)。"""
+
+    def _out(status: str, retry_after: int | None = None) -> ArchiveDownloadLinkOut:
+        return archive_out_from_record(status, key, record, retry_after)
+
+    # ① 失败标记存在 → failed 短路不入队;retry:true → 清标记继续(手动重试不受
+    #    标记 TTL 拘束)
+    if await redis.get(batch_fail_key(key)):
+        if not retry:
+            return _out("failed")
+        await redis.delete(batch_fail_key(key))
+
+    # ② per-user 锁在:value 前缀 == key(本批 job 在跑)→ packing 不重入队;
+    #    前缀 != key(异 key 打包中)→ 429
+    active = await redis.get(batch_active_key(user_id))
+    if active is not None:
+        if active.split(":", 1)[0] == key:
+            return _out("packing")
+        raise HTTPException(429, "已有打包任务进行中,请稍候")
+
+    # ③ 锁不存在 → per-key 在途闸 + per-user 锁单段 Lua 原子落(撞闸重新判定,
+    #    语义照 assets._batch_dispatch)
+    token = uuid.uuid4().hex
+    if await acquire_batch_locks(redis, user_id, key, token) != 1:
+        active2 = await redis.get(batch_active_key(user_id))
+        if active2 is not None:
+            if active2.split(":", 1)[0] == key:
+                return _out("packing")
+            raise HTTPException(429, "已有打包任务进行中,请稍候")
+        gate_ttl = await redis.ttl(batch_keygate_key(key))
+        return _out("packing", retry_after=max(int(gate_ttl), 0))
+
+    # ③.5 manifest 确保:归档 job 只认清单,缺失(过期/崩溃残留清理)用记录重建
+    #    再派发;TTL 同 JOB_RECORD_TTL(内容寻址 key,重复写幂等无害)
+    if await redis.get(batch_manifest_key(key)) is None:
+        await redis.set(
+            batch_manifest_key(key),
+            json.dumps(archive_manifest_payload(
+                [(str(a), str(r)) for a, r in record.get("entries") or []],
+                [str(d) for d in record.get("empty_dirs") or []],
+            )),
+            ex=JOB_RECORD_TTL,
+        )
+
+    # ④ enqueue:_job_id 用 epoch 后缀(同 assets.py;入参 user_id/job_token/
+    #    bucket/key 与 generate_archive_download_zip 对齐)
+    try:
+        job = await pool.enqueue_job(
+            "generate_archive_download_zip",
+            user_id, token, bucket, key,
+            _job_id=f"{key}:{time.time_ns()}{next(_archive_epoch_seq):04d}",
+        )
+        if job is None:
+            raise RuntimeError("enqueue_job 返回 None(队列不可用)")
+    except Exception as e:
+        log.warning("archive zip enqueue fail key=%s err=%s", key, e)
+        # enqueue 抛错/返 None → 按 token Lua 匹配 DEL 刚落的两键回滚,不留锁孤儿
+        with contextlib.suppress(Exception):
+            await release_batch_locks(redis, user_id, key, token)
+        raise HTTPException(503, "打包任务派发失败,请稍后重试") from e
+    return _out("packing")
+
+
+@router.post("/archive-download-link", response_model=ArchiveDownloadLinkOut)
+async def archive_download_link(
+    request: Request,
+    data: ArchiveDownloadLinkIn,
+    db: AsyncSession = Depends(get_db),  # noqa: B008  # FastAPI DI,repo 全量同款
+    permissions: PermissionsService = Depends(get_permissions),  # noqa: B008
+    presign: PresignService = Depends(get_presign),  # noqa: B008
+    audit: AuditService = Depends(get_audit),  # noqa: B008
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008
+    # bool 标量注解 ruff B008 本就不命中(rust 端按注解类型豁免),裸写同存量惯例
+    is_system_admin: bool = Depends(get_is_system_admin),
+    # dict[str, Any](非裸 dict):**ctx 解包进 audit 需值域 Any(mypy 严格模式),
+    # 同 update_folder 既有注释惯例
+    ctx: dict[str, Any] = Depends(get_request_context),  # noqa: B008
+) -> ArchiveDownloadLinkOut:
+    """整夹/混合多选打包创建/轮询双职能(方案 §5.3 第 10 条;六步机制与
+    assets.batch-download-link 同构):端点职责只有校验 + head 探测 + enqueue,
+    展开与分层 FGA 校验全在 service(_expand_archive_targets,内含 denied 审计),
+    重活全部在 worker job。
+
+    - 首次 POST 全量展开并落作业记录 `batchzip:job:{user}:{key}`(EX 3600)
+      + 清单 `batchzip:manifest:{key}`;
+    - 轮询(带 resume_key)只做轻校验(selection_sig 摘要比对,不重算权限);
+    - ready 时刻才做全量复检 + key 收敛(内容一致 → 剩余寿命 URL;翻转 → 按
+      新 key 补记录/清单再走 head/派发);
+    - miss = 失败标记短路 → 锁闸 → 确保 manifest → enqueue(epoch 后缀 _job_id)。
+    """
+    redis = request.app.state.redis
+    pool = request.app.state.arq_pool
+    user_id = str(user.id)
+    selection_sig = canonical_archive_selection(data.folder_ids, data.asset_ids)
+
+    # ── 轮询(resume)轻校验路径 ──────────────────────────────────────────────
+    if data.resume_key:
+        rk = data.resume_key
+        raw = await redis.get(batch_job_record_key(user_id, rk))
+        if raw is None:
+            # 记录缺失/过期/跨用户(记录按用户分存,天然挡住拿别人 key 做 resume)
+            raise HTTPException(400, "打包作业不存在或已过期,请重新发起打包下载")
+        record = json.loads(raw)
+        if record.get("selection_sig") != selection_sig:
+            raise HTTPException(400, "选中集与打包作业不一致,请重新发起打包下载")
+        bucket = str(record.get("bucket") or "")
+        head = await _archive_head(presign, bucket, batch_object_key(rk))
+        if head is not None:
+            age = (datetime.now(UTC) - head["last_modified"]).total_seconds()
+            if age < BATCH_URL_TTL:
+                # ready 时刻:全量复检(重新展开 + 分层权限收敛,denied 审计照常)
+                fresh = await _expand_archive_targets(
+                    db, permissions,
+                    user=user, is_system_admin=is_system_admin,
+                    folder_ids=data.folder_ids, asset_ids=data.asset_ids,
+                    redis=redis, audit=audit, audit_ctx=ctx,
+                )
+                cur_key = compute_archive_key(
+                    fresh.entries, fresh.empty_dirs, fresh.readiness,
+                )
+                if cur_key == rk:
+                    # 内容与就绪位未翻转 → 直接签发(回放走记录)
+                    return await _archive_ready(
+                        presign, audit, request, user, ctx, bucket, rk, age, record,
+                        data.as_attachment,
+                    )
+                # 权限回收/目录结构/就绪位变化 → 按新 key 处理:补写记录 + manifest,
+                # 先 head 新应然 key,命中缓存即免一次重打包(权限变化对调用者透明,
+                # 前端照常按响应里的新 key 继续轮询)
+                new_record = archive_record_payload(
+                    selection_sig=selection_sig, bucket=fresh.bucket, key=cur_key,
+                    filename=fresh.filename, entries=fresh.entries,
+                    empty_dirs=fresh.empty_dirs,
+                    skipped_no_permission=fresh.denied_ids,
+                    skipped_missing_count=fresh.missing_count,
+                    livp_raw_count=fresh.livp_raw_count,
+                    total_files=fresh.total_files,
+                )
+                await redis.set(
+                    batch_job_record_key(user_id, cur_key),
+                    json.dumps(new_record), ex=JOB_RECORD_TTL,
+                )
+                await redis.set(
+                    batch_manifest_key(cur_key),
+                    json.dumps(archive_manifest_payload(fresh.entries, fresh.empty_dirs)),
+                    ex=JOB_RECORD_TTL,
+                )
+                head2 = await _archive_head(
+                    presign, fresh.bucket, batch_object_key(cur_key),
+                )
+                if head2 is not None:
+                    age2 = (datetime.now(UTC) - head2["last_modified"]).total_seconds()
+                    if age2 < BATCH_URL_TTL:
+                        return await _archive_ready(
+                            presign, audit, request, user, ctx, fresh.bucket, cur_key,
+                            age2, new_record, data.as_attachment,
+                        )
+                return await _archive_dispatch(
+                    redis, pool, user_id, cur_key, fresh.bucket, new_record,
+                    retry=data.retry,
+                )
+            # age ≥ 保留期(6h)→ 按 miss 处理(剩余寿命 ≤0 时 ExpiresIn 会直接抛错)
+            log.info("archive zip object expired by age key=%s age=%.0fs", rk, age)
+        # miss → 失败标记短路 → 锁闸 → 确保 manifest → enqueue(内容从记录回放,
+        # 轻校验不重算权限)
+        return await _archive_dispatch(
+            redis, pool, user_id, rk, bucket, record, retry=data.retry,
+        )
+
+    # ── 首次 POST(创建)全量校验路径 ─────────────────────────────────────────
+    # _expand_archive_targets 内含:展开/分层 can_download/上限体积 400、全 denied
+    # 403(audit)、跨项目 400 —— service 已抛 HTTPException,router 不重复包一层。
+    fresh = await _expand_archive_targets(
+        db, permissions,
+        user=user, is_system_admin=is_system_admin,
+        folder_ids=data.folder_ids, asset_ids=data.asset_ids,
+        redis=redis, audit=audit, audit_ctx=ctx,
+    )
+    # 确定性缓存 key:entries + 空目录 + livp 就绪位入 key(内容寻址,与请求 id
+    # 顺序/重复项无关;同选中集两次点击同 key)
+    key = compute_archive_key(fresh.entries, fresh.empty_dirs, fresh.readiness)
+    record = archive_record_payload(
+        selection_sig=selection_sig, bucket=fresh.bucket, key=key,
+        filename=fresh.filename, entries=fresh.entries, empty_dirs=fresh.empty_dirs,
+        skipped_no_permission=fresh.denied_ids,
+        skipped_missing_count=fresh.missing_count,
+        livp_raw_count=fresh.livp_raw_count,
+        total_files=fresh.total_files,
+    )
+    await redis.set(
+        batch_job_record_key(user_id, key), json.dumps(record), ex=JOB_RECORD_TTL,
+    )
+    await redis.set(
+        batch_manifest_key(key),
+        json.dumps(archive_manifest_payload(fresh.entries, fresh.empty_dirs)),
+        ex=JOB_RECORD_TTL,
+    )
+
+    head = await _archive_head(presign, fresh.bucket, batch_object_key(key))
+    if head is not None:
+        age = (datetime.now(UTC) - head["last_modified"]).total_seconds()
+        if age < BATCH_URL_TTL:
+            return await _archive_ready(
+                presign, audit, request, user, ctx, fresh.bucket, key, age, record,
+                data.as_attachment,
+            )
+        log.info("archive zip object expired by age key=%s age=%.0fs", key, age)
+    return await _archive_dispatch(
+        redis, pool, user_id, key, fresh.bucket, record, retry=data.retry,
     )

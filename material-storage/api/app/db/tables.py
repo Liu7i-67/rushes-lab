@@ -146,6 +146,12 @@ class Folder(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("project_id", "minio_prefix", name="uq_folder_project_prefix"),
         Index("ix_folder_project_sensitive", "project_id", "is_sensitive"),
+        # 全局文件夹搜索 + 子树展开/向上回溯(迁移 2026_12_10_0027):
+        # name 的 GIN trgm 支撑 ILIKE 模糊匹配,parent_folder_id B-tree 加速
+        # BFS 展开 / WITH RECURSIVE 回溯(对齐 Asset.__table_args__ trgm 写法)
+        Index("ix_folder_name_trgm", "name", postgresql_using="gin",
+              postgresql_ops={"name": "gin_trgm_ops"}),
+        Index("ix_folder_parent_folder_id", "parent_folder_id"),
     )
 
 

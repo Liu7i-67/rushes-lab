@@ -956,6 +956,7 @@ async def search_assets(
             .join(Project, Folder.project_id == Project.id)
             .where(
                 Project.visibility == "public",
+                Project.deleted_at.is_(None),  # 已逻辑删除项目不参与盲搜(2026-12-10)
                 Folder.is_sensitive.is_(False),
             )
         )
@@ -975,6 +976,7 @@ async def search_assets(
         .join(Project, Folder.project_id == Project.id)
         .where(
             Asset.deleted_at.is_(None),
+            Project.deleted_at.is_(None),  # 已逻辑删除项目不参与盲搜(2026-12-10)
             folder_filter,
             or_(
                 Asset.filename.ilike(pattern, escape="\\"),
@@ -982,7 +984,8 @@ async def search_assets(
                 label_match,
             ),
         )
-        .order_by(Asset.created_at.desc())
+        # id.desc() 补稳定次序:同秒 created_at 的行分页/顺序确定性(2026-12-10)
+        .order_by(Asset.created_at.desc(), Asset.id.desc())
         .limit(limit)
         .offset(offset)
     )

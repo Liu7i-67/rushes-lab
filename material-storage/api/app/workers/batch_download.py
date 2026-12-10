@@ -21,9 +21,16 @@
     粗筛 `^[0-9a-f]{16}\\.zip$` → LastModified >6h → head 校验
     Metadata.kind == "batch_download_zip" 才删(用户自建 derivatives/batch 夹内原片与
     derivatives/{id}/livp.zip 永久衍生物绝不波及)。
-  - 端点侧共用件(assets.py batch-download-link 端点 import):确定性缓存 key、Redis
-    键名、三段锁闸 Lua(两键 NX 原子落 / token 匹配续期 / token 匹配 DEL)、临时目录
-    延迟清理。
+  - generate_archive_download_zip:归档打包 job(整夹/混合多选带相对目录 ZIP,方案
+    docs/qdev/2026-10-pc-project-explorer §5.3 第 7 条)—— 清单外置
+    `batchzip:manifest:{key}`(端点展开子树后写入,arq 入队只传四轻参);缺失按
+    _BatchZipFailure 失败收尾(端点 retry 重建 manifest);其余锁续期 / 信号量 /
+    deadline / 短会话重查 / livp 解包(成员落同 rel_dir)/ multipart 回传 /
+    writeback / 清锁全链复用扁平批量打包同一套基建;空子目录以目录条目保留。
+  - 端点侧共用件(assets.py batch-download-link 端点与 services/archive_download.py
+    import):确定性缓存 key(扁平 compute_batch_key / 归档 compute_archive_key)、
+    Redis 键名、三段锁闸 Lua(两键 NX 原子落 / token 匹配续期 / token 匹配 DEL)、
+    路径段清洗 sanitize_zip_segment、临时目录延迟清理。
 
 阻塞段(boto3 / zip / 文件 IO)一律丢线程池:arq 的 max_jobs 是单事件循环协程数,
 同步阻塞体会冻结整个 worker(asset_purge.py:12 铁律对 worker 同样适用;§6.2)——
@@ -34,6 +41,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import hashlib
+import json
 import logging
 import os
 import re
@@ -116,6 +124,12 @@ def batch_job_record_key(user_id: str, key: str) -> str:
     return f"batchzip:job:{user_id}:{key}"
 
 
+def batch_manifest_key(key: str) -> str:
+    """归档打包清单(job 入参只有四轻参,带 rel_dir 的全量清单外置于此;
+    端点展开子树后写入,worker 读一次进内存;TTL 同作业记录 JOB_RECORD_TTL)。"""
+    return f"batchzip:manifest:{key}"
+
+
 def batch_audited_key(user_id: str, selection: list[str]) -> str:
     """denied 审计去重键(SETNX EX 1800,窗口 ≥ 前端轮询上限)。
 
@@ -153,6 +167,58 @@ def compute_batch_key(readiness: dict[str, bool], allowed_ids: Any) -> str:
     """
     bits = "|".join(f"{aid}:{1 if ok else 0}" for aid, ok in sorted(readiness.items())) or "-"
     material = f"{allowed_digest(allowed_ids)}|{bits}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+# ─── 归档包共用件(整夹/混合多选打包,§5.3 第 7 条;端点 service 与 job 共用)────
+_ARCHIVE_SEGMENT_MAX = 120   # 单段 ≤120 字符(Windows MAX_PATH 异常防御;256 硬限留余量)
+
+
+def sanitize_zip_segment(name: str, fallback: str) -> str:
+    """ZIP 路径单段清洗(目录名/文件名通用;规则对齐 workers/main.py 的
+    _livp_download_base_name,复用同一份非法字符/保留名定义)。
+
+    Windows 非法字符(含控制字符)→ _;去尾部点/空格(「名字.」「名字 」资源管理器
+    解压出错)—— `.`/`..`(及任意全点段)经该步自然清洗为空串回落 fallback;
+    Windows 保留设备名(判首个点之前的首段)加 _ 后缀;单段截断 ≤120 字符
+    (截断可能再生尾部点/空格,二次去除);清洗后空串回落 fallback。非 ASCII
+    (中文)保留 —— zipfile 对非 ASCII 条目名自动打 UTF-8 flag,Win10+ 资源
+    管理器正确解出。
+    """
+    # 懒 import:workers.main 顶部拉 PIL/arq,API 进程(service/端点)import 本模块
+    # 时不付这份重量;与 _pack_and_upload 同款延迟 import 模式
+    from app.workers.main import _LIVP_DL_ILLEGAL_CHARS, _LIVP_DL_RESERVED_NAMES
+
+    seg = _LIVP_DL_ILLEGAL_CHARS.sub("_", name)
+    seg = seg.rstrip(". ")
+    stem, dot, ext = seg.partition(".")
+    if stem.upper() in _LIVP_DL_RESERVED_NAMES:
+        seg = f"{stem}_{dot}{ext}"
+    if len(seg) > _ARCHIVE_SEGMENT_MAX:
+        seg = seg[:_ARCHIVE_SEGMENT_MAX].rstrip(". ")
+    if not seg:
+        seg = fallback
+    return seg
+
+
+def compute_archive_key(
+    entries: list[tuple[str, str]],
+    empty_dirs: list[str],
+    readiness: dict[str, bool],
+) -> str:
+    """归档包确定性 key = sha256("archive-v1|" + 包内容摘要)[:16]。
+
+    输入是包内容的函数:sorted (asset_id, rel_dir) 条目 + sorted 去重空目录 +
+    sorted livp 就绪位 —— 目录结构变化 / 空目录增删 / 就绪位翻转都自然换 key,
+    与请求 id 顺序/重复项无关。"archive-v1|" 前缀把归档包与扁平批量包
+    (compute_batch_key)的 key 空间隔离:同一批资产两种打包形态绝不撞缓存。
+    16 位纯 hex 天然命中 cleanup_batch_zips 的 ^[0-9a-f]{16}\\.zip$ 形态守卫,
+    6h 清理链路零改动复用。
+    """
+    ents = "|".join(f"{aid}@{rel}" for aid, rel in sorted(entries)) or "-"
+    dirs = "|".join(sorted(set(empty_dirs))) or "-"
+    bits = "|".join(f"{aid}:{1 if ok else 0}" for aid, ok in sorted(readiness.items())) or "-"
+    material = f"archive-v1|{ents}|{dirs}|{bits}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
@@ -311,18 +377,59 @@ def _write_zip_entry(zf: zipfile.ZipFile, name: str, src: Any) -> None:
 
 
 def _dedupe_entry_name(name: str, used: set[str]) -> str:
-    """Windows 风格重名去重:IMG_0001.jpg → IMG_0001 (1).jpg(不同夹同名文件很常见)。"""
-    if name not in used:
-        used.add(name)
+    """Windows 风格重名去重:IMG_0001.jpg → IMG_0001 (1).jpg(不同夹同名文件很常见)。
+
+    撞名判定用 casefold(Windows 文件系统大小写不敏感语义;P2-1:文件名是自由
+    数据,同级 `a.jpg`/`A.jpg` 精确比较不撞 → 资源管理器解压合并/静默覆盖)。
+    used 存 casefold 键,返回值保持原始大小写不折叠;完全同名(同大小写)撞名的
+    输出与旧语义逐字节一致。
+    """
+    if name.casefold() not in used:
+        used.add(name.casefold())
         return name
     stem, ext = os.path.splitext(name)
     n = 1
     while True:
         candidate = f"{stem} ({n}){ext}"
-        if candidate not in used:
-            used.add(candidate)
+        if candidate.casefold() not in used:
+            used.add(candidate.casefold())
             return candidate
         n += 1
+
+
+def _dedupe_entry_path(rel_dir: str, filename: str, used: set[str]) -> str:
+    """归档包条目路径:rel_dir 非空 → f"{rel_dir}/{同级去重后名}",同级按 Windows
+    风格 `(1)` 递增去重(used 以完整条目路径的 casefold 为键,天然按目录作用域
+    隔离 —— 不同目录下的同名文件互不挤占序号;casefold 判定兜住 manifest 侧
+    大小写撞名与同级 `a.jpg`/`A.jpg`,Windows 解压不再合并/静默覆盖,P2-1);
+    rel_dir 为空 → 落 ZIP 根,退化为 _dedupe_entry_name(casefold 语义同上,
+    扁平批量包调用路径的命名形态零差异)。livp 解包成员(.jpg/.mp4)同样落该
+    资产的 rel_dir,不扁平抛到 ZIP 根。"""
+    if not rel_dir:
+        return _dedupe_entry_name(filename, used)
+    stem, ext = os.path.splitext(filename)
+    n = 0
+    while True:
+        candidate = filename if n == 0 else f"{stem} ({n}){ext}"
+        full = f"{rel_dir}/{candidate}"
+        if full.casefold() not in used:
+            used.add(full.casefold())
+            return full
+        n += 1
+
+
+def _write_zip_dir_entry(zf: zipfile.ZipFile, rel_dir: str, used_dirs: set[str]) -> None:
+    """空子目录条目(保留空夹结构):ZipInfo 目录形态 = 名尾 `/` +
+    external_attr = (0o40755 << 16) | 0x10(drwxr-xr-x + dos 目录位)—— 资源
+    管理器/ unzip 据此解出空目录。同一 rel_dir 幂等(used_dirs 去重)。"""
+    norm = rel_dir.rstrip("/")
+    if not norm or norm in used_dirs:
+        return
+    used_dirs.add(norm)
+    zinfo = zipfile.ZipInfo(filename=f"{norm}/", date_time=time.localtime()[:6])
+    zinfo.compress_type = zipfile.ZIP_STORED
+    zinfo.external_attr = (0o40755 << 16) | 0x10
+    zf.writestr(zinfo, b"")
 
 
 class _BatchZipFailure(RuntimeError):
@@ -530,10 +637,16 @@ async def _append_asset(
     used: set[str],
     base_name_fn: Any,
     pick_fn: Any,
+    *,
+    rel_dir: str = "",
 ) -> tuple[int, int]:
     """单资产入包,返回 (写入条目数, livp 原始兜底位)。livp 就绪 → 解开衍生物取
     成员重写内名;衍生物对象缺失/未就绪 → 原始 .livp 条目兜底(不炸整个 batch job),
-    兜底位计 1 —— job 实际 livp_raw_count 的计数源(定稿 §6.2 第 6 步回写用)。"""
+    兜底位计 1 —— job 实际 livp_raw_count 的计数源(定稿 §6.2 第 6 步回写用)。
+
+    rel_dir(归档打包 §5.3):条目落指定相对目录(含 livp 解包成员),默认空串 =
+    ZIP 根,扁平批量打包路径行为与旧实现逐字节一致(_dedupe_entry_path 在
+    rel_dir 为空时直接退化到 _dedupe_entry_name)。"""
     filename = row.filename or ""
     aid = str(row.id)
     tags = row.tags or {}
@@ -545,6 +658,7 @@ async def _append_asset(
                 return (
                     await _append_livp_members(
                         zf, s3, row, str(dl_key), tmpdir, used, base_name_fn, pick_fn,
+                        rel_dir=rel_dir,
                     ),
                     0,
                 )
@@ -555,12 +669,12 @@ async def _append_asset(
                 )
         return (
             await _append_stream_entry(zf, s3, row.minio_bucket, row.minio_key,
-                                       _dedupe_entry_name(base_name_fn(filename, aid), used)),
+                                       _dedupe_entry_path(rel_dir, base_name_fn(filename, aid), used)),
             1,
         )
     return (
         await _append_stream_entry(zf, s3, row.minio_bucket, row.minio_key,
-                                   _dedupe_entry_name(base_name_fn(filename, aid), used)),
+                                   _dedupe_entry_path(rel_dir, base_name_fn(filename, aid), used)),
         0,
     )
 
@@ -593,11 +707,14 @@ async def _append_livp_members(
     used: set[str],
     base_name_fn: Any,
     pick_fn: Any,
+    *,
+    rel_dir: str = "",
 ) -> int:
     """livp 就绪:解开 derivatives/{id}/livp.zip 取(最大静态图, 最大视频)成员,
     按批量包自己的清洗/去重规则重写内名后写入 —— 不是把 livp.zip 整体塞入(那会把
     「解出来还是 zip 套 zip」的原始问题搬进批量包)。无可用成员 → 抛错由调用方回落
-    原始 .livp(此时批量 zip 尚未写入任何条目,无半条目污染)。"""
+    原始 .livp(此时批量 zip 尚未写入任何条目,无半条目污染)。rel_dir 非空时
+    成员落同目录(归档打包 §5.3)。"""
     dpath = tmpdir / f"deriv-{row.id}.zip"
 
     def _fetch() -> None:
@@ -615,7 +732,7 @@ async def _append_livp_members(
                 if info is None:
                     continue
                 # used 去重集在本协程 await 期间独占,executor 单线程内变更安全
-                name = _dedupe_entry_name(f"{base}{suffix}", used)
+                name = _dedupe_entry_path(rel_dir, f"{base}{suffix}", used)
                 with zd.open(info) as src:
                     _write_zip_entry(zf, name, src)
                 written += 1
@@ -625,6 +742,186 @@ async def _append_livp_members(
     if n == 0:
         raise _BatchZipFailure("livp 衍生物内无可用成员(jpg/heic/png + mov/mp4)")
     return n
+
+
+# ─── 归档打包 job(整夹/混合多选带相对目录 ZIP,§5.3 第 7 条)────────────────────
+async def generate_archive_download_zip(
+    ctx: dict[str, Any],
+    user_id: str,
+    job_token: str,
+    bucket: str,
+    key: str,
+) -> dict[str, Any]:
+    """归档打包 job(timeout=1800 / max_tries=1,与扁平批量打包同规格):从
+    `batchzip:manifest:{key}` 读端点展开好的 (asset_id, rel_dir) 清单 → 逐条短
+    DB 会话重查 Asset(行删/软删跳过)→ 带相对目录流式写入 ZIP(含空子目录条目,
+    livp 解包成员落同 rel_dir)→ multipart 回传 `derivatives/batch/{key}.zip`
+    (Metadata.kind = batch_download_zip,cleanup_batch_zips 零改动复用)。
+
+    锁续期 / 打包信号量 / deadline / 失败收尾 / livp_raw_count 回写全链复用扁平
+    批量打包的同一套基建;manifest 缺失/损坏 → _BatchZipFailure 失败收尾(端点
+    retry:true 会重建 manifest 再派发)。
+    """
+    settings = get_settings()
+    sm = get_sessionmaker()
+    redis = ctx["redis"]
+    user_id = str(user_id)
+    token = str(job_token)
+    bucket = str(bucket)
+    key = str(key)
+
+    # 1) manifest:先于续期/信号量 —— 缺失场景零打包预算消耗。清单读进内存后整个
+    #    打包期不再回读(TTL 过期与执行竞态无影响);entries 为空同样按失败收尾
+    #    (不产空包)。_finish_failure 自带「锁值匹配才写标记」语义,锁易主/无锁时
+    #    不会误标后继任务。
+    try:
+        raw = await redis.get(batch_manifest_key(key))
+    except Exception as e:
+        log.warning("archive zip manifest read error key=%s err=%s", key, e)
+        raw = None
+    entries: list[tuple[str, str]] = []
+    empty_dirs: list[str] = []
+    if raw:
+        try:
+            manifest = json.loads(raw)
+            entries = [
+                (str(it["asset_id"]), str(it.get("rel_dir") or ""))
+                for it in (manifest.get("entries") or [])
+            ]
+            empty_dirs = [str(d) for d in (manifest.get("empty_dirs") or [])]
+        except Exception as e:
+            log.warning("archive zip manifest decode error key=%s err=%s", key, e)
+            raw = None
+    if not raw or not entries:
+        err = _BatchZipFailure("打包清单缺失或已过期,请重试(将自动重建清单)")
+        await _finish_failure(redis, user_id, key, token, err)
+        return {"status": "failed", "key": key, "error": "manifest_missing"}
+
+    # 2) 执行开始 Lua 续期两键(失主只 log 不写失败标记;语义与扁平打包一致)
+    try:
+        renewed = await renew_batch_locks(redis, user_id, key, token)
+    except Exception as e:
+        log.warning("archive zip lock renew error (proceed) user=%s key=%s err=%s",
+                    user_id, key, e)
+        renewed = 1
+    if renewed != 1:
+        log.warning("archive zip lock lost at start (successor owns) user=%s key=%s",
+                    user_id, key)
+        return {"status": "lock_lost", "key": key}
+
+    # 3) 打包并发信号量 ≤2(共享 _PACK_SEMAPHORE,单进程语义),acquire 限时 120s
+    try:
+        async with asyncio.timeout(_SEMAPHORE_WAIT_S):
+            await _PACK_SEMAPHORE.acquire()
+    except TimeoutError:
+        log.warning("archive zip semaphore wait timeout (>=%ss) key=%s", _SEMAPHORE_WAIT_S, key)
+        await _finish_failure(redis, user_id, key, token, TimeoutError("semaphore wait"))
+        return {"status": "failed", "key": key, "error": "semaphore_wait_timeout"}
+
+    try:
+        return await _pack_archive_and_upload(
+            redis, sm, settings, user_id, token, entries, empty_dirs, bucket, key,
+        )
+    finally:
+        _PACK_SEMAPHORE.release()
+
+
+async def _pack_archive_and_upload(
+    redis: Any,
+    sm: Any,
+    settings: Any,
+    user_id: str,
+    token: str,
+    entries: list[tuple[str, str]],
+    empty_dirs: list[str],
+    bucket: str,
+    key: str,
+) -> dict[str, Any]:
+    """归档打包执行段(与扁平 _pack_and_upload 同构,差异仅在清单驱动 + 空目录
+    条目):逐条短会话重查(查完即关,拉流/组包期间零 DB 会话持有)→ 带相对目录
+    流式写入 → 空子目录条目 → 有效条目 0 不产空包 → multipart 回传 → writeback
+    + 清锁 + 延迟清理。"""
+    from app.workers.main import _livp_download_base_name, _pick_livp_entries
+
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=settings.minio_endpoint_internal,
+        aws_access_key_id=settings.minio_access_key,
+        aws_secret_access_key=settings.minio_secret_key,
+        config=Config(signature_version="s3v4", region_name="us-east-1"),
+    )
+    await _to_thread(_prune_stale_tmp)
+    tmpdir = Path(tempfile.mkdtemp(prefix=f"batchzip-{key}-"))
+    zip_path = tmpdir / f"batch-{key}.zip"
+    # job 自管 deadline(逐条目循环检查剩余时间,余量不足自行按失败收尾)
+    deadline = time.monotonic() + _JOB_TIME_BUDGET_S
+    written = 0
+    livp_raw = 0
+    obj_key = batch_object_key(key)
+    try:
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            used: set[str] = set()
+            used_dirs: set[str] = set()
+            for aid, rel_dir in entries:
+                if time.monotonic() > deadline:
+                    raise _BatchZipFailure(
+                        f"打包截止时间已到(已入包 {written} 项,余量不足)"
+                    )
+                # 逐条短会话重查行(enqueue 到执行隔数分钟,资产可能被软删/purge/
+                # 移动);行删 → 跳过不崩 job。以重查行的当前 minio_key 为唯一事实拉流。
+                async with sm() as db:
+                    row = await db.get(Asset, uuid.UUID(aid))
+                if row is None or row.deleted_at is not None:
+                    log.info("archive zip skip vanished asset=%s key=%s", aid, key)
+                    continue
+                n, raw = await _append_asset(
+                    zf, s3, row, tmpdir, used,
+                    _livp_download_base_name, _pick_livp_entries, rel_dir=rel_dir,
+                )
+                written += n
+                livp_raw += raw
+            # 空子目录条目(仅当最终 written > 0 才上传;全被删时 written == 0
+            # 仍抛 _BatchZipFailure 不产空包)
+            for rel_dir in empty_dirs:
+                _write_zip_dir_entry(zf, rel_dir, used_dirs)
+        if written == 0:
+            raise _BatchZipFailure("有效条目为 0(选集在打包途中全部被删/不存在)")
+        contained = allowed_digest([aid for aid, _ in entries])
+        extra: dict[str, Any] = {
+            "ContentType": "application/zip",
+            # kind 同时是 §6.3 清理 cron 的删除守卫;条目摘要降为观测字段
+            "Metadata": {"kind": BATCH_ZIP_KIND, "contained-sha256": contained},
+        }
+        config = TransferConfig(multipart_threshold=_MULTIPART_THRESHOLD)
+        # boto3 managed transfer 自动分片(Metadata/ContentType 必须经 ExtraArgs 传;
+        # 单次 put_object 有 5GiB 硬限)
+        await _to_thread(
+            s3.upload_file, str(zip_path), bucket, obj_key,
+            ExtraArgs=extra, Config=config,
+        )
+    except BaseException as e:
+        # 取消(arq timeout)时 to_thread 线程继续跑:先 shield 宽限等在途线程再收尾
+        await _await_inflight_grace()
+        await _finish_failure(redis, user_id, key, token, e)
+        _deferred_cleanup(tmpdir)
+        if isinstance(e, asyncio.CancelledError):
+            raise
+        log.exception("archive zip failed key=%s err=%s", key, e)
+        return {"status": "failed", "key": key, "error": type(e).__name__, "entries": written}
+
+    # 成功:实际 livp_raw_count 回写作业记录(先于清锁,锁易主也不回滚交付)
+    await writeback_livp_raw_count(redis, user_id, key, livp_raw)
+    try:
+        released = await release_batch_locks(redis, user_id, key, token)
+    except Exception as e:
+        log.warning("archive zip unlock error key=%s err=%s", key, e)
+        released = 1
+    if released == 0:
+        log.warning("archive zip unlock skipped (lock re-owned) user=%s key=%s", user_id, key)
+    _deferred_cleanup(tmpdir)
+    log.info("archive zip done key=%s bucket=%s entries=%d empty_dirs=%d livp_raw=%d obj=%s",
+             key, bucket, written, len(empty_dirs), livp_raw, obj_key)
+    return {"status": "ok", "key": key, "object_key": obj_key, "entries": written}
 
 
 # ─── 清理 cron(F11)───────────────────────────────────────────────────────────

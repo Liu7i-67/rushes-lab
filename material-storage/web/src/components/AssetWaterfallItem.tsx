@@ -31,10 +31,17 @@ interface Props {
   highlight?: boolean;
   onOpen?: (index: number) => void;
   onToggle?: (id: string) => void;
+  // PC 网盘化交互扩展(2026-12-10 方案 §5.5 第 19 条,全部可选):
+  // 不传时根节点不挂对应 handler,渲染输出与现状逐字节一致(FolderDetailPage 复用零破坏)
+  /** 双击瓦片(文件 → 直接开预览;页面层决定语义) */
+  onDoubleClick?: (asset: Asset, index: number) => void;
+  /** 右键瓦片:本组件内先 preventDefault + stopPropagation 拦浏览器默认菜单,再交页面统一菜单 */
+  onContextMenu?: (e: React.MouseEvent, asset: Asset, index: number) => void;
 }
 
 export function AssetWaterfallItem({
   asset, index, variant, selectable, selected, highlight, onOpen, onToggle,
+  onDoubleClick, onContextMenu,
 }: Props) {
   const hasThumb = !!asset.tags?.thumbnail_key;
   const [imgError, setImgError] = useState(false);
@@ -70,6 +77,16 @@ export function AssetWaterfallItem({
     else onOpen?.(index);
   };
 
+  // 双击/右键透传(仅当回调传入才挂 handler):右键先拦浏览器默认菜单与冒泡,
+  // 再把事件原样交页面层统一上下文菜单(§5.5 第 19 条)
+  const handleDoubleClick = () => onDoubleClick?.(asset, index);
+  const handleContextMenu = (e: React.MouseEvent) => {
+    if (!onContextMenu) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onContextMenu(e, asset, index);
+  };
+
   return (
     <div
       data-asset-id={asset.id}
@@ -77,6 +94,8 @@ export function AssetWaterfallItem({
       role="button"
       tabIndex={0}
       onClick={handleClick}
+      onDoubleClick={onDoubleClick ? handleDoubleClick : undefined}
+      onContextMenu={onContextMenu ? handleContextMenu : undefined}
       onKeyDown={(e) => {
         // 键盘可达性(P2-4):Enter/Space 与点击同款 handleClick;Space 需
         // preventDefault,否则按键会滚动页面。仅改交互,视觉零变化

@@ -1143,6 +1143,7 @@ from app.workers.baidu_backup import (  # noqa: E402
 )
 from app.workers.batch_download import (  # noqa: E402
     cleanup_batch_zips,
+    generate_archive_download_zip,
     generate_batch_download_zip,
 )
 
@@ -1195,6 +1196,10 @@ class WorkerSettings:
         # 清标记入新队,两个 10GB 级 job 并发双跑、双跑 finally 还会互相误删锁);
         # 重试语义统一交给手动通道,瞬时失败由用户一次重试恢复
         func(generate_batch_download_zip, timeout=1800, max_tries=1),
+        # 归档打包(整夹/混合多选带相对目录 ZIP,pc-project-explorer 方案 §5.3
+        # 第 8 条):与批量打包同规格 timeout=1800/max_tries=1 —— 同一把
+        # _PACK_SEMAPHORE(2)、同一套锁闸与 retry:true 手动重试通道
+        func(generate_archive_download_zip, timeout=1800, max_tries=1),
     ]
     cron_jobs = _CRON_JOBS
     # crons 别名:arq 本体只认 cron_jobs;契约测试按 WorkerSettings.crons 读取,

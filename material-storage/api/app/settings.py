@@ -97,6 +97,18 @@ class Settings(BaseSettings):
     # 普通下载/缩略图仍用 presigned_normal_ttl_seconds,不随本次放宽
     presigned_part_ttl_seconds: int = 21600       # 6 h,分片上传 PUT 签名
 
+    # ─── 整夹/混合打包 ZIP 上限(2026-12-10 PC 项目详情页方案 §5.1 第 3 条)────
+    # 归档打包(worker 复用 batch_download 基建)单次允许的文件数 / 折算体积
+    # 上限;.env 可调(改后 ms-api/ms-worker 需 --force-recreate 重读)
+    archive_download_max_files: int = Field(
+        1000, ge=1, le=10000,
+        description="整夹/混合打包 ZIP 单次最大文件数上限",
+    )
+    archive_download_max_bytes: int = Field(
+        10 * 1024**3, ge=1024**2,
+        description="整夹/混合打包 ZIP 单次最大折算体积上限(默认 10GiB,livp 按 3x 折算)",
+    )
+
     # ─── audit 留存 ───────────────────────────────────────────────────────────
     audit_retention_days: int = 365
 

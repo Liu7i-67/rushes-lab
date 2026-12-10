@@ -37,6 +37,7 @@ import type {
   DeletedProjectsPage,
   DownloadLink,
   Folder,
+  FolderSearchResult,
   FolderTemplate,
   FolderTemplateEntry,
   FolderUpdateIn,
@@ -574,6 +575,17 @@ export const useSearchAssets = (q: string | null) =>
     queryKey: ['asset-search', q],
     queryFn: async () =>
       (await http.get<SearchResult[]>('/api/v1/assets/search', { params: { q } })).data,
+    enabled: !!q && q.trim().length > 0,
+  });
+
+// PC 网盘化重构(2026-12-10 方案 §5.2/§5.4 第 12 条):全局文件夹搜索(名称 pg_trgm
+// ILIKE;后端已按 can_view + 非敏感祖先链过滤,回填完整路径面包屑与直属文件计数)。
+// 写法镜像 useSearchAssets:q 为 null / 空白时 enabled=false 不发请求。
+export const useSearchFolders = (q: string | null) =>
+  useQuery({
+    queryKey: ['search-folders', q],
+    queryFn: async () =>
+      (await http.get<FolderSearchResult[]>('/api/v1/folders/search', { params: { q } })).data,
     enabled: !!q && q.trim().length > 0,
   });
 

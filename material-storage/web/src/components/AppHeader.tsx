@@ -8,9 +8,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AutoComplete, Badge, Empty, Modal, Tag } from 'antd';
-import { Bell, FileText, Search as SearchIcon, Inbox, Settings as SettingsIcon } from 'lucide-react';
+import { Bell, FileText, Folder, Search as SearchIcon, Inbox, Settings as SettingsIcon } from 'lucide-react';
 import { TaskCenterDrawer } from './TaskCenterDrawer';
-import { useMe, useNotificationsUnread, useProjects, useSearchAssets } from '../api/hooks';
+import { useMe, useNotificationsUnread, useProjects, useSearchAssets, useSearchFolders } from '../api/hooks';
 import { UserMenu } from './UserMenu';
 import { useCompactViewport } from '../lib/use-viewports';
 import type { Me } from '../api/types';
@@ -349,6 +349,8 @@ function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void 
     return () => clearTimeout(t);
   }, [q]);
   const { data: searchHits } = useSearchAssets(debounced || null);
+  // §5.6 第 23 条:文件夹命中(与文件搜索并行;q 空时 enabled=false 不发请求)
+  const { data: folderHits } = useSearchFolders(debounced || null);
 
   const options = useMemo(() => {
     const opts: { value: string; label: React.ReactNode; key: string; action: () => void }[] = [];
@@ -363,13 +365,40 @@ function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void 
         label: (
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '4px 0' }}>
             <SearchIcon size={14} strokeWidth={1.8} style={{ color: 'var(--ms-accent)' }} />
-            <span style={{ color: 'var(--ms-accent)' }}>搜全部文件:「{debounced}」</span>
+            <span style={{ color: 'var(--ms-accent)' }}>搜全部文件夹与文件:「{debounced}」</span>
             <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--ms-ink-subtle)' }}>
-              {(searchHits?.length ?? 0) > 0 ? `${searchHits!.length} 条命中` : '进入搜索页'}
+              {(folderHits?.length ?? 0) + (searchHits?.length ?? 0) > 0
+                ? `${folderHits?.length ?? 0} 夹 / ${searchHits?.length ?? 0} 文件`
+                : '进入搜索页'}
             </span>
           </div>
         ),
         action: () => navigate(`/search?q=${encodeURIComponent(debounced)}`),
+      });
+      // §5.6 第 23 条:匹配文件夹置顶(最多 5 条),点击/回车直达项目内对应层级
+      (folderHits ?? []).slice(0, 5).forEach(f => {
+        // path_names 末位是自身;一级文件夹 slice(0,-1) 为空 → 只显示项目名(防悬挂「 / 」)
+        const pathText = [f.project_name, ...f.path_names.slice(0, -1)].filter(Boolean).join(' / ');
+        opts.push({
+          key: `f-${f.id}`,
+          value: `文件夹 ${f.name}`,
+          label: (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '4px 0' }}>
+              <Folder size={13} strokeWidth={1.6}
+                      style={{ color: f.is_sensitive ? 'var(--ms-accent)' : 'var(--ms-ink-subtle)', flexShrink: 0 }} />
+              <span style={{
+                flexShrink: 0, maxWidth: 180,
+                color: f.is_sensitive ? 'var(--ms-accent)' : 'var(--ms-ink)',
+                overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+              }}>{f.name}</span>
+              <span style={{
+                flex: 1, minWidth: 0, fontSize: 11, color: 'var(--ms-ink-subtle)', textAlign: 'right',
+                overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+              }}>{pathText}</span>
+            </div>
+          ),
+          action: () => navigate(`/projects/${f.project_id}/folders/${f.id}`),
+        });
       });
       (searchHits ?? []).slice(0, 6).forEach(r => {
         opts.push({
@@ -433,7 +462,7 @@ function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void 
     });
 
     return opts;
-  }, [projects, q, navigate, debounced, searchHits]);
+  }, [projects, q, navigate, debounced, searchHits, folderHits]);
 
   return (
     <Modal

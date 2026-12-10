@@ -215,6 +215,48 @@ export async function postBatchDownloadLink(body: BatchDownloadBody): Promise<Ba
   return (await http.post<BatchDownloadResult>('/api/v1/assets/batch-download-link', body)).data;
 }
 
+// ─── 归档打包下载(整夹 / 多选文件夹+文件混合 / 纯多选文件统一入口;PC 网盘化
+// ─── 重构 2026-12-10 方案 §5.3/§5.4 第 13 条。编排在本文件外,见 use-archive-download)──
+
+/** POST /api/v1/folders/archive-download-link 请求体:folder_ids + asset_ids 任意
+ *  组合(不可同时为空,后端 422);纯文件选集传 folder_ids=[](文件放 ZIP 根)。*/
+export interface ArchiveDownloadBody {
+  folder_ids?: string[];
+  asset_ids?: string[];
+  as_attachment?: boolean;
+  resume_key?: string;
+  retry?: boolean;
+}
+
+/** 归档打包响应(三态同形,与 BatchDownloadResult 同构):ZIP 内保留完整相对目录
+ *  层级与空子目录;skipped 列表只回 id 不回文件名(防侧信道,≤50 个,前端用自己
+ *  已加载的 Asset 名渲染);livp_raw_count = 以原始 .livp 兜底入包的数量。*/
+export interface ArchiveDownloadResult {
+  status: 'ready' | 'packing' | 'failed';
+  /** 确定性缓存 key;轮询附 resume_key = 最近一次响应的 key。*/
+  key: string;
+  url?: string;
+  expires_in?: number;
+  filename: string;
+  /** 本次入包允许下载的文件总数。*/
+  total_files: number;
+  skipped_no_permission_count: number;
+  skipped_no_permission: string[];
+  skipped_missing_count: number;
+  livp_raw_count: number;
+  /** packing 且撞跨用户 per-key 闸时携带(闸剩余 TTL,供提示预计等待)。*/
+  retry_after_seconds?: number;
+}
+
+/** 创建/轮询双职能端点(§5.3 第 10 条):首次 POST 做子树展开 + 分层 FGA + 上限校验
+ *  (≤1000 文件 / ≤10GiB)并落 manifest;带 resume_key 的轮询只做轻校验。错误分流
+ *  与批量端点同构,由调用方(use-archive-download)处置。*/
+export async function postArchiveDownloadLink(
+  body: ArchiveDownloadBody,
+): Promise<ArchiveDownloadResult> {
+  return (await http.post<ArchiveDownloadResult>('/api/v1/folders/archive-download-link', body)).data;
+}
+
 // 轮询上限自适应(定稿 §6.4):max(180s, 估算合计 bytes ÷ 20MB/s),封顶 900s。
 // 10GB 视频批量的打包时间是主路径而非边缘 — 未加载页资产无 size 时按 50MB/个 保守均值
 // 计入估算(调用方负责合计),避免混选场景提前假超时。
