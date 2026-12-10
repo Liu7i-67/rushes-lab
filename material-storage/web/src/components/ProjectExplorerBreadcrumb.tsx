@@ -211,12 +211,14 @@ export function ProjectExplorerBreadcrumb({
     }}>项目列表</span>,
   );
   pushSep();
+  // 已在项目根(activeFolderId === null)时项目名即当前位置:渲染为纯文本不可点
+  // (无 onClick / 无 pointer 手势,避免推一条相同 URL 的重复历史栈);文件夹内保持可点
   nodes.push(
     <span
       key="project"
       title={project?.name}
-      style={clickableSegStyle()}
-      onClick={onNavigateRoot}
+      style={inFolder ? clickableSegStyle() : currentSegStyle()}
+      onClick={inFolder ? onNavigateRoot : undefined}
     >
       {project?.name ?? '—'}
     </span>,

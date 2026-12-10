@@ -19,6 +19,7 @@ import { AssetSummaryPanel } from './AssetSummaryPanel';
 import { FolderInvitePanel } from './FolderInvitePanel';
 import { FolderGrantsPanel } from './FolderGrantsPanel';
 import { RequestLinkCreateModal } from './RequestLinkCreateModal';
+import { FolderPermChips } from './ProjectExplorerBreadcrumb';
 import { useFolder } from '../api/hooks';
 import type { Asset, Folder, Me } from '../api/types';
 
@@ -165,9 +166,10 @@ function FolderDetailHeader({
               </span>
             )}
           </div>
-          {/* 我的有效权限 chips(ProjectDetailPage MyFolderPerms 同款;实时权限未回时先空) */}
+          {/* 我的有效权限 chips(复用 ProjectExplorerBreadcrumb 的 FolderPermChips,
+              与 ProjectDetailPage MyFolderPerms 同款;实时权限未回时先空) */}
           <div style={{ marginTop: 6, minHeight: 20 }}>
-            <PermChips folder={folder} />
+            <FolderPermChips folder={folder} />
             {liveLoading && (
               <span style={{ fontSize: 11.5, color: 'var(--ms-ink-subtle)' }}>权限加载中…</span>
             )}
@@ -250,36 +252,6 @@ function HintBox({ icon, title, children }: {
 }
 
 // ─── 局部子组件 ─────────────────────────────────────────────────────────────
-
-/** 「我的有效权限」chips(ProjectDetailPage MyFolderPerms 私有组件同形复制,不可改动既有文件)。 */
-function PermChips({ folder }: { folder: Folder }) {
-  const perms = [
-    folder.my_can_admin && { label: '管理', color: 'var(--ms-accent)', bg: 'var(--ms-accent-soft)' },
-    folder.my_can_upload && { label: '上传', color: 'var(--ms-amber)', bg: '#FEF3E8' },
-    folder.my_can_download && { label: '下载', color: 'var(--ms-emerald)', bg: 'var(--ms-emerald-soft)' },
-    folder.my_can_view && !folder.my_can_download && !folder.my_can_upload
-      && { label: '查看', color: 'var(--ms-ink-muted)', bg: 'var(--ms-hairline-soft)' },
-  ].filter(Boolean) as { label: string; color: string; bg: string }[];
-
-  if (perms.length === 0) return null;
-
-  return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-      <span style={{
-        fontSize: 10, letterSpacing: '0.04em', color: 'var(--ms-ink-subtle)',
-        fontFamily: 'var(--ms-font-mono)', marginRight: 2,
-      }}>我:</span>
-      {perms.map(p => (
-        <span key={p.label} style={{
-          padding: '1px 6px',
-          background: p.bg, color: p.color,
-          borderRadius: 3,
-          fontSize: 10.5, fontWeight: 500, letterSpacing: '0.02em',
-        }}>{p.label}</span>
-      ))}
-    </span>
-  );
-}
 
 /** meta 行(AssetSummaryPanel MetaRow 同形简化版)。 */
 function MetaRow({

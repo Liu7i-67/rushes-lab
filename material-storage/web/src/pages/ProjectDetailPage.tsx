@@ -1139,6 +1139,11 @@ export default function ProjectDetailPage() {
           await del.mutateAsync(a.id);
           message.success(`已删除「${a.filename}」`);
           selection.setSelectedAssetIds(prev => prev.filter(id => id !== a.id));
+          // 抽屉(asset 态)正展示该文件时一并关闭:同「存 index 不存 id」口径,删除后
+          // refetch 会把同下标顶成别的文件,不关会「同一位置静默换内容」
+          if (inspectorAssetIndex != null && assetItems[inspectorAssetIndex]?.id === a.id) {
+            setInspectorAssetIndex(null);
+          }
         } catch (e) {
           message.error(errorMessage(e, '删除失败'));
         }
@@ -1414,8 +1419,10 @@ export default function ProjectDetailPage() {
             showTotal={(t) => `共 ${t} 个文件`}
             onChange={(p) => {
               setPage(p);
-              // 跨页保留选中(双选集不清);预览指向旧页列表下标,随翻页关闭
+              // 跨页保留选中(双选集不清);预览与详情抽屉都指向旧页列表下标,随翻页关闭
+              // (抽屉同「存 index 不存 id」,不关会指向翻页后同下标的另一个文件)
               setPreviewIndex(null);
+              setInspectorAssetIndex(null);
               tableScrollRef.current?.scrollTo({ top: 0 });
             }}
           />

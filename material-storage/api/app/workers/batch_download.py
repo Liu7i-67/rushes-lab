@@ -377,26 +377,34 @@ def _write_zip_entry(zf: zipfile.ZipFile, name: str, src: Any) -> None:
 
 
 def _dedupe_entry_name(name: str, used: set[str]) -> str:
-    """Windows 风格重名去重:IMG_0001.jpg → IMG_0001 (1).jpg(不同夹同名文件很常见)。"""
-    if name not in used:
-        used.add(name)
+    """Windows 风格重名去重:IMG_0001.jpg → IMG_0001 (1).jpg(不同夹同名文件很常见)。
+
+    撞名判定用 casefold(Windows 文件系统大小写不敏感语义;P2-1:文件名是自由
+    数据,同级 `a.jpg`/`A.jpg` 精确比较不撞 → 资源管理器解压合并/静默覆盖)。
+    used 存 casefold 键,返回值保持原始大小写不折叠;完全同名(同大小写)撞名的
+    输出与旧语义逐字节一致。
+    """
+    if name.casefold() not in used:
+        used.add(name.casefold())
         return name
     stem, ext = os.path.splitext(name)
     n = 1
     while True:
         candidate = f"{stem} ({n}){ext}"
-        if candidate not in used:
-            used.add(candidate)
+        if candidate.casefold() not in used:
+            used.add(candidate.casefold())
             return candidate
         n += 1
 
 
 def _dedupe_entry_path(rel_dir: str, filename: str, used: set[str]) -> str:
     """归档包条目路径:rel_dir 非空 → f"{rel_dir}/{同级去重后名}",同级按 Windows
-    风格 `(1)` 递增去重(used 以完整条目路径为键,天然按目录作用域隔离 —— 不同
-    目录下的同名文件互不挤占序号);rel_dir 为空 → 落 ZIP 根,退化为
-    _dedupe_entry_name 原语义(扁平批量包调用路径零行为差异)。livp 解包成员
-    (.jpg/.mp4)同样落该资产的 rel_dir,不扁平抛到 ZIP 根。"""
+    风格 `(1)` 递增去重(used 以完整条目路径的 casefold 为键,天然按目录作用域
+    隔离 —— 不同目录下的同名文件互不挤占序号;casefold 判定兜住 manifest 侧
+    大小写撞名与同级 `a.jpg`/`A.jpg`,Windows 解压不再合并/静默覆盖,P2-1);
+    rel_dir 为空 → 落 ZIP 根,退化为 _dedupe_entry_name(casefold 语义同上,
+    扁平批量包调用路径的命名形态零差异)。livp 解包成员(.jpg/.mp4)同样落该
+    资产的 rel_dir,不扁平抛到 ZIP 根。"""
     if not rel_dir:
         return _dedupe_entry_name(filename, used)
     stem, ext = os.path.splitext(filename)
@@ -404,8 +412,8 @@ def _dedupe_entry_path(rel_dir: str, filename: str, used: set[str]) -> str:
     while True:
         candidate = filename if n == 0 else f"{stem} ({n}){ext}"
         full = f"{rel_dir}/{candidate}"
-        if full not in used:
-            used.add(full)
+        if full.casefold() not in used:
+            used.add(full.casefold())
             return full
         n += 1
 

@@ -60,15 +60,27 @@ def _descendant_closure(root_ids: list[str], children_map: dict[str, list[Any]])
     return closure
 
 
-def _first_free_name(safe: str, used: set[str]) -> str:
-    """同级 `(1)` 重名去重(目录名;os.path.splitext 对无扩展名目录天然退化)。"""
-    if safe not in used:
+def _first_free_name(safe: str, used: set[str], *, is_dir: bool = False) -> str:
+    """同级 `(1)` 重名去重;把最终名(原始大小写)的 casefold 键写入 used 并返回。
+
+    撞名判定用 casefold(Windows 大小写不敏感语义;P2-1:PG 的 uq_folder_project_prefix
+    大小写敏感,同级 `IMG`/`img` 可真实共存,精确比较会让 ZIP 内两条 rel_dir 在
+    资源管理器解压合并、同名文件静默覆盖)。落包名保持原始大小写不折叠;完全同名
+    (同大小写)撞名的输出与旧语义逐字节一致。
+
+    is_dir=True(目录段):整体 stem 拼接 —— 目录没有扩展名概念,`备份.tar.gz`
+    撞名 → `备份.tar.gz (1)`(资源管理器目录复制语义,P2-3);is_dir=False
+    (文件侧缺省)保 splitext 形态 `a (1).tar.gz`。used 存 casefold 键,调用方
+    勿再自行 add 原始名(会污染 casefold 键集)。"""
+    if safe.casefold() not in used:
+        used.add(safe.casefold())
         return safe
-    stem, ext = os.path.splitext(safe)
+    stem, ext = (safe, "") if is_dir else os.path.splitext(safe)
     n = 1
     while True:
         candidate = f"{stem} ({n}){ext}"
-        if candidate not in used:
+        if candidate.casefold() not in used:
+            used.add(candidate.casefold())
             return candidate
         n += 1
 
@@ -81,8 +93,8 @@ def _assign_rel_dirs(
     *,
     is_system_admin: bool,
 ) -> dict[str, str]:
-    """迭代 BFS 展开(§5.3 第 9 条第 3 款):每夹分配 sanitize + 同级 (1) 去重后的
-    rel_dir;顶层根互为同级(共用 ZIP 根作用域),子目录作用域 = 各自父级。遍历中
+    """迭代 BFS 展开(§5.3 第 9 条第 3 款):每夹分配 sanitize + 同级 casefold (1)
+    去重后的 rel_dir;顶层根互为同级(共用 ZIP 根作用域),子目录作用域 = 各自父级。遍历中
     遇到 is_sensitive=True 且非系统 admin 且无 sensitive_folder#can_view 的夹 →
     截断该分支(夹本身与其后代都不展开,零结构泄露 —— 历史敏感夹下普通子夹孤儿
     的侧信道封死在展开层)。"""
@@ -97,8 +109,7 @@ def _assign_rel_dirs(
         if row.is_sensitive and not is_system_admin and fid not in viewable_sensitive:
             continue
         safe = sanitize_zip_segment(row.name or "", _folder_fallback(row))
-        final = _first_free_name(safe, root_used)
-        root_used.add(final)
+        final = _first_free_name(safe, root_used, is_dir=True)
         rel_dirs[fid] = final
         queue.append((fid, final))
     while queue:
@@ -111,8 +122,7 @@ def _assign_rel_dirs(
             if child.is_sensitive and not is_system_admin and cid not in viewable_sensitive:
                 continue  # 敏感孤儿防御:截断该分支
             safe = sanitize_zip_segment(child.name or "", _folder_fallback(child))
-            final = _first_free_name(safe, used)
-            used.add(final)
+            final = _first_free_name(safe, used, is_dir=True)
             crel = f"{prel}/{final}" if prel else final
             rel_dirs[cid] = crel
             queue.append((cid, crel))

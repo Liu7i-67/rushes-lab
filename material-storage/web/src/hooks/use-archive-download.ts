@@ -65,6 +65,12 @@ const POLL_INTERVAL_MS = 3000;
 /** modal.confirm 阈值(与现有批量下载 >20 同口径,§5.4 第 14 条第 2 点)。 */
 const CONFIRM_FILE_THRESHOLD = 20;
 
+/** 选集规模上限(前端预检;与后端 `ArchiveDownloadLinkIn` 的 Pydantic max_length 对齐,
+ *  出处:api/app/services/archive_download_dto.py — folder_ids ≤200 / asset_ids ≤1000)。
+ *  超限时后端回 422 英文校验文案直出不可读,前端先行拦截不发请求。 */
+export const ARCHIVE_MAX_FOLDER_IDS = 200;
+export const ARCHIVE_MAX_ASSET_IDS = 1000;
+
 // axios 错误里的 HTTP 状态码(与 asset-download.ts 私有 helper 同款,本地复制避免
 // 为单一消费方扩散既有文件导出面)
 function httpStatus(e: unknown): number | undefined {
@@ -296,6 +302,15 @@ export function useArchiveDownload(): ArchiveDownloadApi {
   const startArchiveDownload = (sel: ArchiveDownloadSelection) => {
     if (busyRef.current) return;
     if (sel.folderIds.length === 0 && sel.assetIds.length === 0) return;
+
+    // 选集规模预检(后端 ArchiveDownloadLinkIn max_length 兜底):超上限直接中文提示
+    // 并返回 —— 不弹保存框、不发请求、不进轮询(否则 422 英文校验文案直出)
+    if (sel.folderIds.length > ARCHIVE_MAX_FOLDER_IDS || sel.assetIds.length > ARCHIVE_MAX_ASSET_IDS) {
+      message.warning(
+        `一次最多打包 ${ARCHIVE_MAX_FOLDER_IDS} 个文件夹 / ${ARCHIVE_MAX_ASSET_IDS} 个文件,请减少勾选或分批下载`,
+      );
+      return;
+    }
 
     // 触发前校验(§5.4 第 14 条第 2 点,后端仍兜底):单文件夹且子树无文件 →
     // 前端提前提示,不发请求(元数据缺失时不武断判空,交后端 400)

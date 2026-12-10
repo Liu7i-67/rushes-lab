@@ -13,6 +13,12 @@ OpenFGA / MinIO / Redis / arq)。OpenFGA 校验用内存 check 替身注入 perm
                                     → test_compute_archive_key_*
   _dedupe_entry_path(同级撞名 (1) 递增 / rel_dir 空/非空 / 不同目录同名不互相挤占)
                                     → test_dedupe_entry_path_*
+  casefold 撞名判定(同级 IMG/img 折叠 / 大小写文件名 (1) 递增 / 同大小写回归锚)
+  + 目录名整体 stem 形态(备份.tar.gz (1))(P2-1/P2-3)
+                                    → test_first_free_name_casefold_*
+                                    → test_first_free_name_dir_whole_stem_form
+                                    → test_dedupe_entry_path_sibling_case_dirs_files_both_intact
+                                    → test_dedupe_entry_path_casefold_and_file_form_anchor
   _write_zip_dir_entry(目录条目可被 zipfile 读回为目录 / external_attr / 幂等)
                                     → test_write_zip_dir_entry_*
   manifest 缺失 → worker 失败路径(失败标记 + 清锁 + 不出包)
@@ -425,6 +431,65 @@ def test_dedupe_entry_path_sanitize_friendly_example() -> None:
     used.add(n1)
     n2 = _first_free_name(sanitize_zip_segment("图?", "fb"), used)
     assert (n1, n2) == ("图_", "图_ (1)")
+
+
+# ─── P2-1/P2-3:casefold 撞名判定 + 目录名整体 stem 形态 ───────────────────────
+def test_first_free_name_casefold_sibling_and_exact_case_anchor() -> None:
+    """P2-1:同级 IMG/img(PG 允许共存)casefold 判定撞名 → 第二个 `img (1)`;
+    完全同名(同大小写)撞名输出与旧语义一致(回归锚)。落包名保持原始大小写。"""
+    used: set[str] = set()
+    assert _first_free_name("IMG", used, is_dir=True) == "IMG"
+    assert _first_free_name("IMG", used, is_dir=True) == "IMG (1)", "同大小写撞名回归锚"
+    assert _first_free_name("img", used, is_dir=True) == "img (2)", "casefold 撞名,序号共用顺延"
+
+
+def test_first_free_name_dir_whole_stem_form() -> None:
+    """P2-3:目录段不保扩展名 —— `备份.tar.gz` 撞名 → `备份.tar.gz (1)`
+    (资源管理器目录复制语义),不是 `备份.tar (1).gz`。"""
+    used: set[str] = set()
+    assert _first_free_name("备份.tar.gz", used, is_dir=True) == "备份.tar.gz"
+    assert _first_free_name("备份.tar.gz", used, is_dir=True) == "备份.tar.gz (1)"
+    # 无扩展名目录名 is_dir=True/False 输出一致(旧语义不变)
+    used2: set[str] = set()
+    assert _first_free_name("图", used2, is_dir=True) == "图"
+    assert _first_free_name("图", used2, is_dir=True) == "图 (1)"
+
+
+def test_dedupe_entry_path_sibling_case_dirs_files_both_intact() -> None:
+    """P2-1 端到端(树层 + 条目层):同级 IMG/img 两个文件夹各含同名文件 →
+    第二夹 rel_dir 折叠为 `img (1)`,ZIP 内两文件 `root/IMG/a.jpg` 与
+    `root/img (1)/a.jpg` 都完整存在,资源管理器解压不再合并/覆盖。"""
+    root = mk_folder("root")
+    up = mk_folder("IMG", parent=root.id)
+    low = mk_folder("img", parent=root.id)
+    rels = _assign([root, up, low], [str(root.id)], set())
+    assert rels[str(up.id)] == "root/IMG"
+    assert rels[str(low.id)] == "root/img (1)", "casefold 去重生效"
+    used: set[str] = set()
+    p1 = _dedupe_entry_path(rels[str(up.id)], "a.jpg", used)
+    p2 = _dedupe_entry_path(rels[str(low.id)], "a.jpg", used)
+    assert (p1, p2) == ("root/IMG/a.jpg", "root/img (1)/a.jpg"), "两文件都完整存在"
+
+
+def test_dedupe_entry_path_casefold_and_file_form_anchor() -> None:
+    """P2-1(worker 层):同 rel_dir 内大小写撞名 `a.tar.gz`/`A.tar.gz` → (1) 递增;
+    文件侧 splitext 形态不变(④ 回归锚);ZIP 根退化分支同语义;manifest 异态
+    携带 IMG/img 双 rel_dir 时完整路径 casefold 兜底。"""
+    used: set[str] = set()
+    assert _dedupe_entry_path("d", "a.tar.gz", used) == "d/a.tar.gz"
+    # 文件侧保持 splitext(最后一段点)行为不变 = Windows 文件复制语义(现状正确;
+    # 指令 ④ 示例 `a (1).tar.gz` 与其自身「保持 splitext 不变」矛盾,以规范表述为准)
+    assert _dedupe_entry_path("d", "a.tar.gz", used) == "d/a.tar (1).gz", "文件侧形态回归锚"
+    assert _dedupe_entry_path("d2", "a.jpg", used) == "d2/a.jpg"
+    assert _dedupe_entry_path("d2", "a.jpg", used) == "d2/a (1).jpg", "单点扩展名 file (1).ext"
+    assert _dedupe_entry_path("d", "A.tar.gz", used) == "d/A.tar (2).gz", "casefold 撞名顺延"
+    assert _dedupe_entry_path("", "a.jpg", used) == "a.jpg"
+    assert _dedupe_entry_path("", "A.jpg", used) == "A (1).jpg", "ZIP 根退化分支同语义"
+    used2: set[str] = set()
+    assert _dedupe_entry_path("IMG", "a.jpg", used2) == "IMG/a.jpg"
+    assert _dedupe_entry_path("img", "a.jpg", used2) == "img/a (1).jpg", (
+        "跨 rel_dir 大小写撞名兜底,两文件都完整存在"
+    )
 
 
 # ─── _write_zip_dir_entry ─────────────────────────────────────────────────────

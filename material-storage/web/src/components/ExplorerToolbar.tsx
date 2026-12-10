@@ -305,20 +305,15 @@ export function ExplorerToolbar({
               权限
             </Button>
           </Tooltip>
-          <Popconfirm
-            title={`删除文件夹「${selectedFolder.name}」?`}
-            description="需先清空文件夹;删除后不可恢复"
-            okText="删除" okButtonProps={{ danger: true }}
-            disabled={!canDeleteSel || !selFolderEmpty}
-            onConfirm={() => onDeleteFolder(selectedFolder)}
-          >
-            <Tooltip title={selFolderDeleteTip}>
-              <Button size="small" danger icon={<Trash2 size={13} strokeWidth={2} />}
-                      disabled={!canDeleteSel || !selFolderEmpty}>
-                删除
-              </Button>
-            </Tooltip>
-          </Popconfirm>
+          {/* 无 Popconfirm:onDeleteFolder 页面侧已有 modal.confirm(右键删除同一条确认
+              链路),这里再包一层会连弹两个确认框 */}
+          <Tooltip title={selFolderDeleteTip}>
+            <Button size="small" danger icon={<Trash2 size={13} strokeWidth={2} />}
+                    disabled={!canDeleteSel || !selFolderEmpty}
+                    onClick={() => onDeleteFolder(selectedFolder)}>
+              删除
+            </Button>
+          </Tooltip>
         </>
       )}
       {mixed && <span style={HINT_STYLE}>批量编辑请仅勾选文件</span>}
