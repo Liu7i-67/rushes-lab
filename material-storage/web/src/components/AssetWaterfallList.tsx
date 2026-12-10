@@ -35,6 +35,12 @@ interface Props {
   onToggle?: (id: string) => void;
   /** 空数组时的占位(沿用 AssetCardList 惯例:emptyText ?? null,由页面传 antd Empty) */
   emptyText?: React.ReactNode;
+  // PC 网盘化交互扩展(2026-12-10 方案 §5.5 第 19 条,全部可选、原样透传到瓦片根节点):
+  // 不传时行为与现状逐字节一致(FolderDetailPage 复用路径零破坏)
+  /** 双击瓦片(参数 = 原 assets 数组的 asset 与下标,与 onOpen 的 index 同语义) */
+  onDoubleClick?: (asset: Asset, index: number) => void;
+  /** 右键瓦片(preventDefault/stopPropagation 在 AssetWaterfallItem 内完成,回调拿原始事件) */
+  onContextMenu?: (e: React.MouseEvent, asset: Asset, index: number) => void;
 }
 
 /** 占位瓦片纵横比小循环,模拟瀑布流高低错落的占位观感 */
@@ -50,6 +56,7 @@ function tileRelativeHeight(a: Asset): number {
 
 export function AssetWaterfallList({
   assets, variant, loading, highlightId, onOpen, selectable, selectedIds, onToggle, emptyText,
+  onDoubleClick, onContextMenu,
 }: Props) {
   const cols = variant === 'small' ? 5 : 2;
 
@@ -132,6 +139,8 @@ export function AssetWaterfallList({
               highlight={asset.id === highlightId}
               onOpen={onOpen}
               onToggle={onToggle}
+              onDoubleClick={onDoubleClick}
+              onContextMenu={onContextMenu}
             />
           ))}
         </div>

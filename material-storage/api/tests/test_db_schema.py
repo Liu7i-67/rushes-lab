@@ -48,6 +48,10 @@ def test_all_tables_in_metadata() -> None:
         "user_create_grants",
         # 0023:用户级偏好(设置页「默认收拢全部文件夹」;JSONB 存已知键全集)
         "user_prefs",
+        # 0025:项目订阅(上传提醒)/ 0026:iOS 推送设备 token —— 两迁移落地时
+        # 未同步本断言(基线即红,2026-12-10 folder-search 周期补齐;只增不改)
+        "project_subscriptions",
+        "push_device_tokens",
     }
 
 
@@ -72,6 +76,25 @@ def test_asset_size_bytes_is_bigint() -> None:
 def test_folder_unique_constraint() -> None:
     constraints = {c.name for c in Folder.__table__.constraints}
     assert "uq_folder_project_prefix" in constraints
+
+
+def test_folder_search_indices() -> None:
+    """全局文件夹搜索两枚索引(迁移 2026_12_10_0027,2026-12-10 方案 §5.1 第 1 条)。
+
+    - ix_folder_name_trgm:name 的 GIN trgm(ILIKE 模糊子串,assets 侧 0006/0007
+      同款 gin_trgm_ops);模型元数据须与迁移同步声明,防模型/DB 漂移。
+    - ix_folder_parent_folder_id:parent_folder_id B-tree,加速子树 BFS 展开与
+      WITH RECURSIVE 向上回溯。
+    """
+    indices = {i.name: i for i in Folder.__table__.indexes}
+    assert "ix_folder_name_trgm" in indices
+    assert "ix_folder_parent_folder_id" in indices
+    trgm = indices["ix_folder_name_trgm"]
+    assert trgm.dialect_options["postgresql"]["using"] == "gin"
+    assert trgm.dialect_options["postgresql"]["ops"] == {"name": "gin_trgm_ops"}
+    assert [c.name for c in trgm.columns] == ["name"]
+    p_idx = indices["ix_folder_parent_folder_id"]
+    assert [c.name for c in p_idx.columns] == ["parent_folder_id"]
 
 
 def test_audit_event_indices() -> None:

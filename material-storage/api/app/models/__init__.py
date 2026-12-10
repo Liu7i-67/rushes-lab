@@ -436,6 +436,27 @@ class FolderUpdateIn(BaseModel):
     )
 
 
+class FolderSearchResultOut(ORMModel):
+    """GET /folders/search 单条命中(2026-12-10 PC 全局搜索方案 §5.2 第 4 条)。
+
+    path_names / path_ids:自**一级文件夹**起至命中夹自身的名称 / id 正序链
+    (如 ["2026拍摄", "精修"]),由路由层 WITH RECURSIVE 向上回溯构建;
+    project_name 供全局搜索结果展示「项目 / 路径」面包屑。
+    """
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    project_name: str
+    parent_folder_id: uuid.UUID | None = None
+    name: str
+    is_sensitive: bool
+    path_names: list[str]
+    path_ids: list[uuid.UUID]
+    direct_file_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
 class ApprovalOut(ORMModel):
     id: uuid.UUID
     applicant_user_id: uuid.UUID
