@@ -1396,7 +1396,7 @@ export default function ProjectDetailPage() {
                 emptyText={tableEmpty}
               />
             )}
-            {atRoot && rootEmpty}
+            {atRoot && childFolders.length === 0 && rootEmpty}
           </div>
         )}
       </div>
