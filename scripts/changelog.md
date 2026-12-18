@@ -1,3 +1,7 @@
+## 2026-12-18
+
+- **PC 网页端瀑布流小图/大图视图新增 LIVP 实况与视频格式角标(feat/waterfall-media-type-badge 分支交付,commit 14d8e36,方案=docs/qdev/2026-12-18-waterfall-media-type-badge.md;未合并未部署,待用户拍板)**——项目详情页与独立文件夹页的小图(5 列)/大图(2 列)瀑布流中,`.livp` 实况照片瓦片左下角显示「实况」同心虚线圆图标胶囊、视频文件显示「播放」三角图标胶囊,肉眼即可区分实况/视频与普通图片(此前缩略图外观完全一致无法分辨)。实现=单文件 AssetWaterfallItem.tsx(188→280 行):模块私有 getMediaBadgeKind 判定(livp 优先→content_type video/ 前缀→12 个视频扩展名兜底,与后端 thumb_exts.py 同口径刻意排除 .ts)+LivePhotoIcon 内联 SVG+lucide Play;深色磨砂胶囊 22/26px 随规格适配,hover 展示文件名时角标自动隐藏互斥,pointerEvents none+aria-hidden 保证单击/双击/右键/键盘事件全穿透;Props 契约零变化、两调用方自动同步生效。质量闸:专职测试独立审查 P0=0/P1=0,tsc/lint/build 三绿(PM 亲跑);P2×5 记档不修(极扁瓦片角标与选中徽标同列视觉堆叠/.ts+video/mp2t 按 MIME 判视频与后端同构/防御性死代码/.mp4 点文件口径理论分歧/前端视频扩展名表 3 份语义各异待第 4 消费点再收敛)。零后端/零迁移/零新依赖;浏览器视觉验收待部署后人工。
+
 ## 2026-12-10
 
 - **prod 部署+push fork 全闭环(bf8b30f→9d2e6d7,fork 86f7d8b..9d2e6d7 已推)**——PC 网盘化重构+文件夹搜索+整夹打包+P2×7 修复+闻人羽热修一并上 prod:增量外科通道(35 文件 289KB 单流一次过)+SPA 128KB×12 片(2 次断流自动重试全过,md5 596e9d37… 双侧一致);SOP 顺序=rsync 落位→**alembic 对账 0026→upgrade 0027(head)→两索引结构实证(msuser/material_storage)**→restart ms-api/ms-worker→poc-nginx 连带→SPA 原子替换(备份 web.bak-20261210-explorer-prod);验证=DEPLOYED.md 9d2e6d7+**双入口指纹 index-BOwwgsQY.js 一致**(内网 :80/外网 :18080)+auth/me 401+容器特征串 2/2+**修复 chunk md5 三环境同值**(37c05766… dev/prod/本地)+真实流量 banner 轮询 200 零 error/traceback;凌晨部署窗口流量稀疏,建议日间观察 ms-api 日志与真实用户 PC 项目页反馈。生产回滚材料:web.bak-20261210-explorer-prod + git checkout bf8b30f 重走分片通道。
