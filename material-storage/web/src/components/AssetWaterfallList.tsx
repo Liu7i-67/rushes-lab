@@ -1,5 +1,5 @@
 /**
- * AssetWaterfallList — PC 瀑布流列表容器(小图 5 列 / 大图 2 列,variant 决定)。
+ * AssetWaterfallList — PC 瀑布流列表容器(variant 决定缩略图规格档;每行列数来自本地视图配置)。
  * 方案出处:docs/qdev/2026-11-25-pc-folder-view-modes.md §2.4/§2.5 + 决策 D8 退路。
  * 实现(D8 预定退路,测试后修复轮 P1-1):按列均分 —— JS 把 assets 分成 N 列,
  * 外层 grid repeat(N, minmax(0,1fr)) gap 12 只做列容器,每列 flex column gap 12
@@ -10,17 +10,22 @@
  * 每次放入当前估算总高最小的列,不全局排序。
  * 职责边界:只负责列分配、布局、loading 占位、空态透传与逐瓦片装配;
  * 单瓦片视觉/缩略图请求在 AssetWaterfallItem,模式持久化在 hooks/use-view-mode.ts(本文件不消费)。
+ * 列数配置源(2026-12-18 方案 §5.2):hooks/use-view-grid-columns.ts 订阅 localStorage
+ * key 'ms-pc-view-grid-columns'(默认 small:5 / large:2,范围 1-20,实时落盘 + 跨标签同步);
+ * 列数派生密度档位 normal(≤6)/compact(7-12)/dense(13-20),决定网格 gap 与瓦片密度档。
  * data-asset-id 全列表只在 AssetWaterfallItem 根节点一层(深链 querySelector 取第一个不受影响)。
  * props 与 AssetCardList 同名同形:selectable/selectedIds(string[])/onToggle/onOpen(index)/
  * highlightId;空态处理沿用 AssetCardList 的 emptyText ?? null 惯例。
  */
 import { useMemo } from 'react';
 import { AssetWaterfallItem } from './AssetWaterfallItem';
+import { getGridDensity, useViewGridColumns } from '../hooks/use-view-grid-columns';
 import type { Asset } from '../api/types';
+import type { GridDensity } from '../hooks/use-view-grid-columns';
 
 interface Props {
   assets: Asset[];
-  /** small→5 列 + size=small;large→2 列 + size=large(方案 §2.4/§2.5) */
+  /** small→size=small + 列数取本地配置 small 档;large→size=large + 列数取 large 档(方案 §2.4/§2.5) */
   variant: 'small' | 'large';
   /** true 时渲染等列数灰色占位瓦片(先于空态判断,语义与 AssetCardList.loading 一致) */
   loading?: boolean;
@@ -58,7 +63,13 @@ export function AssetWaterfallList({
   assets, variant, loading, highlightId, onOpen, selectable, selectedIds, onToggle, emptyText,
   onDoubleClick, onContextMenu,
 }: Props) {
-  const cols = variant === 'small' ? 5 : 2;
+  // 列数本地配置订阅:hook 无条件置顶(先于任何 useMemo 与条件早退,useCompactViewport 红线同款,方案 §6.1)
+  const [gridCols] = useViewGridColumns();
+  const cols = variant === 'small' ? gridCols.small : gridCols.large;
+  // 密度三档(方案 §5.2):≤6 列 normal 与现状像素一致;7-12 列 compact;13-20 列 dense
+  const density: GridDensity = getGridDensity(cols);
+  // 网格与列内 flex 共用的间距:normal 12 / compact 8 / dense 6
+  const gap = density === 'normal' ? 12 : density === 'compact' ? 8 : 6;
 
   // 列分配(贪心最短列优先):index 随瓦片绑定,onOpen(index) 语义与 AssetCardList
   // 同(原 assets 数组下标),瀑布流列序不改变详情 Drawer 的 ‹ n/N › 切张顺序
@@ -86,11 +97,11 @@ export function AssetWaterfallList({
         style={{
           display: 'grid',
           gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-          gap: 12,
+          gap,
         }}
       >
         {Array.from({ length: cols }, (_, c) => (
-          <div key={c} style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+          <div key={c} style={{ display: 'flex', flexDirection: 'column', gap, minWidth: 0 }}>
             {Array.from({ length: rows }, (_, r) => {
               const i = c * rows + r;
               return (
@@ -98,7 +109,7 @@ export function AssetWaterfallList({
                   key={r}
                   style={{
                     aspectRatio: PLACEHOLDER_RATIOS[i % PLACEHOLDER_RATIOS.length],
-                    borderRadius: 'var(--ms-radius-md)',
+                    borderRadius: density === 'dense' ? 'var(--ms-radius-sm)' : 'var(--ms-radius-md)',
                     background: 'var(--ms-hairline-soft)',
                     border: '1px solid var(--ms-hairline)',
                   }}
@@ -122,18 +133,19 @@ export function AssetWaterfallList({
       style={{
         display: 'grid',
         gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-        gap: 12,
+        gap,
         alignItems: 'start',
       }}
     >
       {columns.map((col, c) => (
-        <div key={c} style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+        <div key={c} style={{ display: 'flex', flexDirection: 'column', gap, minWidth: 0 }}>
           {col.map(({ asset, index }) => (
             <AssetWaterfallItem
               key={asset.id}
               asset={asset}
               index={index}
               variant={variant}
+              density={density}
               selectable={selectable}
               selected={selectedIds?.includes(asset.id) ?? false}
               highlight={asset.id === highlightId}

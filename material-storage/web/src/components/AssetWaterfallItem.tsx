@@ -1,6 +1,8 @@
 /**
- * AssetWaterfallItem — PC 瀑布流单瓦片(小图 5 列 / 大图 2 列共用,variant 决定缩略图规格)。
- * 方案出处:docs/qdev/2026-11-25-pc-folder-view-modes.md §3.1 C。
+ * AssetWaterfallItem — PC 瀑布流单瓦片(variant 决定缩略图规格;列数密度档位由 density prop 注入)。
+ * 方案出处:docs/qdev/2026-11-25-pc-folder-view-modes.md §3.1 C;
+ * 密度三档适配(2026-12-18 方案 §5.3):density 由 AssetWaterfallList 按本地列数配置派生,
+ * normal(≤6 列)与历史写死值逐像素一致,compact(7-12)/dense(13-20)微缩图标/角标/内边距/字号。
  * 职责边界:只渲染单个资产瓦片(aspect-ratio 盒 + 封面图 + 选中/高亮/hover 视觉 + 点击回调);
  * 列数/网格布局由 AssetWaterfallList 负责,页面层状态(选中集合/Drawer)不在此感知。
  * 缩略图 URL 走 react-query,queryKey ['thumbnail-url', asset.id, size] 与 AssetThumbnail.tsx:21-31
@@ -12,6 +14,7 @@ import { useState } from 'react';
 import { http } from '../api/client';
 import type { Asset } from '../api/types';
 import { isLivpAsset } from '../lib/asset-download';
+import type { GridDensity } from '../hooks/use-view-grid-columns';
 
 // color-mix() 支持检测(P2-1 渐变回退门控):老浏览器(<Chrome 111)不支持时,
 // 含 color-mix 的 background 声明会在 CSS 解析期整条丢弃。检测一次存模块级常量,
@@ -20,12 +23,74 @@ const supportsColorMix = typeof CSS !== 'undefined'
   && typeof CSS.supports === 'function'
   && CSS.supports('color', 'color-mix(in srgb, red 50%, transparent)');
 
+// ---- 列数密度三档视觉参数表(2026-12-18 方案 §5.3,按 density 查表避免内联三目地狱) ----
+// normal 档与历史写死值逐像素一致;compact/dense 仅微缩图标/角标/内边距/字号。
+// variant 联动差异(小图/大图规格)统一用 small/large 两键表达,仅 normal 档两键不同。
+interface DensityStyle {
+  /** 瓦片容器圆角令牌 */
+  radius: string;
+  /** 兜底 FileText 图标尺寸(无缩略图 / 签名失败 / img onError) */
+  fallbackIcon: { small: number; large: number };
+  /** 左上角选中对勾徽标:size=徽标直径,offset=top/left,inset=内嵌 Check 尺寸 */
+  checkBadge: { size: number; offset: number; inset: number };
+  /** 左下角媒体格式角标:size=容器直径(按 variant),offset=left/bottom,live/play=图标尺寸(按 variant) */
+  mediaBadge: {
+    size: { small: number; large: number };
+    offset: number;
+    liveIcon: { small: number; large: number };
+    playIcon: { small: number; large: number };
+  };
+  /** hover 文件名浮层:padding 顶留给遮罩渐变,fontSize 单行文件名 */
+  hoverOverlay: { padding: string; fontSize: number };
+}
+
+const DENSITY_STYLES: Readonly<Record<GridDensity, DensityStyle>> = {
+  normal: {
+    radius: 'var(--ms-radius-md)',
+    fallbackIcon: { small: 32, large: 48 },
+    checkBadge: { size: 22, offset: 8, inset: 14 },
+    mediaBadge: {
+      size: { small: 22, large: 26 },
+      offset: 8,
+      liveIcon: { small: 13, large: 15 },
+      playIcon: { small: 10, large: 12 },
+    },
+    hoverOverlay: { padding: '22px 10px 8px', fontSize: 12.5 },
+  },
+  compact: {
+    radius: 'var(--ms-radius-md)',
+    fallbackIcon: { small: 24, large: 24 },
+    checkBadge: { size: 18, offset: 5, inset: 11 },
+    mediaBadge: {
+      size: { small: 18, large: 18 },
+      offset: 5,
+      liveIcon: { small: 11, large: 11 },
+      playIcon: { small: 9, large: 9 },
+    },
+    hoverOverlay: { padding: '14px 6px 5px', fontSize: 11 },
+  },
+  dense: {
+    radius: 'var(--ms-radius-sm)',
+    fallbackIcon: { small: 18, large: 18 },
+    checkBadge: { size: 15, offset: 3, inset: 10 },
+    mediaBadge: {
+      size: { small: 15, large: 15 },
+      offset: 3,
+      liveIcon: { small: 9, large: 9 },
+      playIcon: { small: 8, large: 8 },
+    },
+    hoverOverlay: { padding: '10px 4px 3px', fontSize: 10 },
+  },
+};
+
 interface Props {
   asset: Asset;
   /** 点击打开详情时的下标(容器传入,语义与 AssetCardList.onOpen 的 index 一致) */
   index: number;
   /** small→240px 规格(size=small);large→1024px 规格(size=large) */
   variant: 'small' | 'large';
+  /** 列数密度档位(由 AssetWaterfallList 按列数派生;默认 'normal' 与现状像素一致) */
+  density?: GridDensity;
   selectable?: boolean;
   selected?: boolean;
   /** 盲搜深链定位高亮(与 AssetCardList.tsx:76,:86-87 同视觉语言) */
@@ -88,7 +153,7 @@ function LivePhotoIcon({ size }: { size: number }) {
 }
 
 export function AssetWaterfallItem({
-  asset, index, variant, selectable, selected, highlight, onOpen, onToggle,
+  asset, index, variant, density = 'normal', selectable, selected, highlight, onOpen, onToggle,
   onDoubleClick, onContextMenu,
 }: Props) {
   const hasThumb = !!asset.tags?.thumbnail_key;
@@ -117,7 +182,10 @@ export function AssetWaterfallItem({
   // hover 展示文件名浮层时隐藏避免遮挡文件名开头(方案 §3.1 D2);不依赖 showImg,
   // 缩略图生成中/失败(FileText 兜底)时仍可识别
   const badgeKind = getMediaBadgeKind(asset);
-  const badgeBoxSize = variant === 'large' ? 26 : 22;
+  // 密度档位查表(§5.3 映射表):normal 与历史写死值逐像素一致,compact/dense 微缩
+  const ds = DENSITY_STYLES[density];
+  const large = variant === 'large';
+  const badgeBoxSize = large ? ds.mediaBadge.size.large : ds.mediaBadge.size.small;
 
   const handleClick = () => {
     // selectable 时点击=多选切换(项目详情页语义);否则=打开详情(独立文件夹页语义)。
@@ -165,7 +233,7 @@ export function AssetWaterfallItem({
         width: '100%',
         aspectRatio: String(ratio),
         overflow: 'hidden',
-        borderRadius: 'var(--ms-radius-md)',
+        borderRadius: ds.radius,
         background: 'var(--ms-hairline-soft)',
         // 描边分层:选中=accent 2px;深链高亮=accent 1px+soft 环(AssetCardList 同语言);
         // 平时 hairline,hover 描边加深给可点击反馈
@@ -198,19 +266,19 @@ export function AssetWaterfallItem({
           display: 'flex', alignItems: 'center', justifyContent: 'center',
           color: 'var(--ms-ink-subtle)',
         }}>
-          <FileText size={variant === 'large' ? 48 : 32} strokeWidth={1.5} />
+          <FileText size={large ? ds.fallbackIcon.large : ds.fallbackIcon.small} strokeWidth={1.5} />
         </span>
       )}
 
       {selected && (
         // 选中徽标:左上角 accent 圆点 + 对勾(方案 §2.8)
         <span style={{
-          position: 'absolute', top: 8, left: 8, zIndex: 2,
-          width: 22, height: 22, borderRadius: '50%',
+          position: 'absolute', top: ds.checkBadge.offset, left: ds.checkBadge.offset, zIndex: 2,
+          width: ds.checkBadge.size, height: ds.checkBadge.size, borderRadius: '50%',
           background: 'var(--ms-accent)', color: 'var(--ms-surface)',
           display: 'flex', alignItems: 'center', justifyContent: 'center',
         }}>
-          <Check size={14} strokeWidth={3} />
+          <Check size={ds.checkBadge.inset} strokeWidth={3} />
         </span>
       )}
 
@@ -223,8 +291,8 @@ export function AssetWaterfallItem({
           aria-hidden="true"
           style={{
             position: 'absolute',
-            left: 8,
-            bottom: 8,
+            left: ds.mediaBadge.offset,
+            bottom: ds.mediaBadge.offset,
             zIndex: 1,
             width: badgeBoxSize,
             height: badgeBoxSize,
@@ -240,10 +308,10 @@ export function AssetWaterfallItem({
           }}
         >
           {badgeKind === 'livp' ? (
-            <LivePhotoIcon size={variant === 'large' ? 15 : 13} />
+            <LivePhotoIcon size={large ? ds.mediaBadge.liveIcon.large : ds.mediaBadge.liveIcon.small} />
           ) : (
             <Play
-              size={variant === 'large' ? 12 : 10}
+              size={large ? ds.mediaBadge.playIcon.large : ds.mediaBadge.playIcon.small}
               fill="currentColor"
               strokeWidth={1.8}
               style={{ marginLeft: 1 }}
@@ -262,10 +330,10 @@ export function AssetWaterfallItem({
         // 单行截断与现有视觉不变
         <span style={{
           position: 'absolute', left: 0, right: 0, bottom: 0, zIndex: 1,
-          padding: '22px 10px 8px',
+          padding: ds.hoverOverlay.padding,
           background: supportsColorMix ? undefined : 'rgba(26, 26, 26, 0.72)',
           color: 'var(--ms-canvas)',
-          fontSize: 12.5, lineHeight: 1.4,
+          fontSize: ds.hoverOverlay.fontSize, lineHeight: 1.4,
           whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
         }}>
           <span aria-hidden style={{
