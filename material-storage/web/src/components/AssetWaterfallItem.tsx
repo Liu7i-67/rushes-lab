@@ -6,11 +6,12 @@
  * 缩略图 URL 走 react-query,queryKey ['thumbnail-url', asset.id, size] 与 AssetThumbnail.tsx:21-31
  * 同族共享缓存(staleTime 25min 同口径);无缩略图/加载失败回落 FileText 文件图标(沿用其兜底视觉)。
  */
-import { FileText, Check } from 'lucide-react';
+import { FileText, Check, Play } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { http } from '../api/client';
 import type { Asset } from '../api/types';
+import { isLivpAsset } from '../lib/asset-download';
 
 // color-mix() 支持检测(P2-1 渐变回退门控):老浏览器(<Chrome 111)不支持时,
 // 含 color-mix 的 background 声明会在 CSS 解析期整条丢弃。检测一次存模块级常量,
@@ -39,6 +40,53 @@ interface Props {
   onContextMenu?: (e: React.MouseEvent, asset: Asset, index: number) => void;
 }
 
+// ---- 左下角媒体格式角标(2026-12-18 方案 §5.1,全部模块私有不 export) ----
+type MediaBadgeKind = 'livp' | 'video';
+
+// 与后端 api/app/services/thumb_exts.py 的 VIDEO_EXTS 同口径(12 个扩展名);
+// 刻意不含 .ts:与 TypeScript 源码撞扩展名,素材库误派发成本高于 MPEG-TS 素材收益
+const VIDEO_EXTS = new Set([
+  '.mp4', '.mov', '.webm', '.m4v', '.avi', '.mkv',
+  '.3gp', '.mts', '.m2ts', '.wmv', '.mpg', '.mpeg',
+]);
+
+// 判定顺序:① livp 优先(防止异常 video/* content_type 误归为视频);
+// ② content_type video/* 前缀(大小写不敏感);
+// ③ 扩展名兜底(覆盖 Firefox 等上传落 application/octet-stream 的场景);
+// 其余返回 null(不渲染角标)
+function getMediaBadgeKind(asset: Asset): MediaBadgeKind | null {
+  if (isLivpAsset(asset)) return 'livp';
+  const ct = (asset.content_type ?? '').toLowerCase();
+  if (ct.startsWith('video/')) return 'video';
+  const name = (asset.filename ?? '').toLowerCase();
+  const dot = name.lastIndexOf('.');
+  if (dot >= 0 && VIDEO_EXTS.has(name.slice(dot))) return 'video';
+  return null;
+}
+
+// 经典 Live Photo 三层同心图标:外圈虚线圆 + 内圈实线圆 + 中心实心点(内联 SVG 零外部依赖)
+function LivePhotoIcon({ size }: { size: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      {/* 外圈虚线圆 */}
+      <circle cx="12" cy="12" r="9.5" strokeDasharray="2.2 2.4" />
+      {/* 内圈实线圆 */}
+      <circle cx="12" cy="12" r="5.2" />
+      {/* 中心实心点 */}
+      <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 export function AssetWaterfallItem({
   asset, index, variant, selectable, selected, highlight, onOpen, onToggle,
   onDoubleClick, onContextMenu,
@@ -64,6 +112,12 @@ export function AssetWaterfallItem({
   const h = asset.tags?.thumbnail_height;
   const ratio = typeof w === 'number' && w > 0 && typeof h === 'number' && h > 0 ? w / h : 1;
   const showImg = hasThumb && data?.url && !imgError;
+
+  // 左下角媒体格式角标(livp=实况同心圆 / video=播放三角;纯同步派生,零 state 零请求),
+  // hover 展示文件名浮层时隐藏避免遮挡文件名开头(方案 §3.1 D2);不依赖 showImg,
+  // 缩略图生成中/失败(FileText 兜底)时仍可识别
+  const badgeKind = getMediaBadgeKind(asset);
+  const badgeBoxSize = variant === 'large' ? 26 : 22;
 
   const handleClick = () => {
     // selectable 时点击=多选切换(项目详情页语义);否则=打开详情(独立文件夹页语义)。
@@ -157,6 +211,44 @@ export function AssetWaterfallItem({
           display: 'flex', alignItems: 'center', justifyContent: 'center',
         }}>
           <Check size={14} strokeWidth={3} />
+        </span>
+      )}
+
+      {badgeKind && !hover && (
+        // 格式角标:左下角圆形深色磨砂胶囊(纯图标,不拦截事件:pointerEvents none +
+        // aria-hidden,单击/双击/右键/键盘交互全部穿透至卡片根节点)。rgba 硬编码与
+        // hover 浮层遮罩色同族(非主题令牌);backdropFilter 旧浏览器不支持时自动
+        // 回退为实色半透明底
+        <span
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            left: 8,
+            bottom: 8,
+            zIndex: 1,
+            width: badgeBoxSize,
+            height: badgeBoxSize,
+            borderRadius: '50%',
+            background: 'rgba(26, 26, 26, 0.62)',
+            border: '1px solid rgba(255, 255, 255, 0.22)',
+            backdropFilter: 'blur(4px)',
+            color: '#FFFFFF',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            pointerEvents: 'none',
+          }}
+        >
+          {badgeKind === 'livp' ? (
+            <LivePhotoIcon size={variant === 'large' ? 15 : 13} />
+          ) : (
+            <Play
+              size={variant === 'large' ? 12 : 10}
+              fill="currentColor"
+              strokeWidth={1.8}
+              style={{ marginLeft: 1 }}
+            />
+          )}
         </span>
       )}
 
