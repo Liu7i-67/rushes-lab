@@ -16,7 +16,7 @@ import { Check, Folder as FolderIcon, Lock } from 'lucide-react';
 import { useState } from 'react';
 import type { CSSProperties, MouseEvent } from 'react';
 import type { Folder } from '../api/types';
-import { getGridDensity, useViewGridColumns } from '../hooks/use-view-grid-columns';
+import { getGridDensity, getGridGap, useViewGridColumns } from '../hooks/use-view-grid-columns';
 import type { GridDensity } from '../hooks/use-view-grid-columns';
 
 interface Props {
@@ -46,7 +46,7 @@ export function ExplorerFolderGrid({
   if (folders.length === 0) return null;
   const cols = mode === 'small' ? gridCols.small : gridCols.large;
   const density = getGridDensity(cols);
-  const gap = density === 'normal' ? 12 : density === 'compact' ? 8 : 6;
+  const gap = getGridGap(density);
 
   return (
     <div style={{ marginBottom: 16 }}>

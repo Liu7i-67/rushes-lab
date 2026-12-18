@@ -40,6 +40,18 @@ export function getGridDensity(cols: number): GridDensity {
   return 'dense';
 }
 
+/**
+ * 密度档位 → 网格间距(px),与 getGridDensity 同源的三档映射:
+ * normal 12 / compact 8 / dense 6。
+ * 消费方:AssetWaterfallList(瀑布流列容器与列内 flex 共用)、
+ * ExplorerFolderGrid(文件夹卡片网格)。
+ */
+export function getGridGap(density: GridDensity): number {
+  if (density === 'normal') return 12;
+  if (density === 'compact') return 8;
+  return 6;
+}
+
 /** 读 localStorage 并逐字段清洗;无值/坏 JSON/非普通对象回落默认值。 */
 export function readViewGridColumns(): ViewGridColumns {
   try {

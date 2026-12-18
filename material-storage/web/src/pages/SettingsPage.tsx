@@ -184,16 +184,18 @@ export default function SettingsPage() {
   };
 
   // 两行配置项共用渲染(小图 / 大图每行数量):合法整数即时落盘,
-  // 失焦/回车钳制;changeOnWheel={false} 防页面滚轮误改数值。
-  const renderColRow = (label: string, hint: string, field: 'small' | 'large') => (
+  // 失焦/回车钳制;changeOnWheel={false} 防页面滚轮误改数值;
+  // label htmlFor ↔ InputNumber id 关联(可访问性,id 由调用方传入)。
+  const renderColRow = (label: string, hint: string, field: 'small' | 'large', id: string) => (
     <div style={colRowStyle}>
-      <span style={{ flex: 1, minWidth: 0 }}>
+      <label htmlFor={id} style={{ flex: 1, minWidth: 0 }}>
         <span style={colRowLabelStyle}>{label}</span>
         <span style={colRowHintStyle}>{hint}</span>
-      </span>
+      </label>
       <InputNumber
-        min={1}
-        max={20}
+        id={id}
+        min={VIEW_GRID_COLS_MIN}
+        max={VIEW_GRID_COLS_MAX}
         precision={0}
         step={1}
         changeOnWheel={false}
@@ -316,8 +318,8 @@ export default function SettingsPage() {
               marginTop: 14, paddingTop: 14, rowGap: 12, display: 'grid',
               borderTop: '1px solid var(--ms-hairline-soft)',
             }}>
-              {renderColRow('小图模式每行数量', '默认 5', 'small')}
-              {renderColRow('大图模式每行数量', '默认 2', 'large')}
+              {renderColRow('小图模式每行数量', '默认 5', 'small', 'view-grid-cols-small')}
+              {renderColRow('大图模式每行数量', '默认 2', 'large', 'view-grid-cols-large')}
             </div>
           </div>
         </section>

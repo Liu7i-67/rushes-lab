@@ -2,9 +2,10 @@
  * AssetWaterfallList — PC 瀑布流列表容器(variant 决定缩略图规格档;每行列数来自本地视图配置)。
  * 方案出处:docs/qdev/2026-11-25-pc-folder-view-modes.md §2.4/§2.5 + 决策 D8 退路。
  * 实现(D8 预定退路,测试后修复轮 P1-1):按列均分 —— JS 把 assets 分成 N 列,
- * 外层 grid repeat(N, minmax(0,1fr)) gap 12 只做列容器,每列 flex column gap 12
- * 竖向堆叠;列间互不影响高度,矮瓦片下方不留空洞、后续瓦片自然上移补位(此前
- * 单 grid 按行对齐、行高=该行最高瓦片会留空洞,不满足瀑布流诉求)。
+ * 外层 grid repeat(N, minmax(0,1fr)) 只做列容器,gap 默认 12、随密度档位收窄
+ * 8/6(见下方列数密度说明,映射收敛在 hook 的 getGridGap);每列 flex column
+ * 共用同一 gap 竖向堆叠;列间互不影响高度,矮瓦片下方不留空洞、后续瓦片自然
+ * 上移补位(此前单 grid 按行对齐、行高=该行最高瓦片会留空洞,不满足瀑布流诉求)。
  * 分配策略:贪心最短列优先(useMemo 包裹)—— 按 tags.thumbnail_width/height 估算
  * 瓦片相对高度(以列宽为 1 单位,缺失/非法按 1:1 兜底 §2.11),保持输入顺序遍历、
  * 每次放入当前估算总高最小的列,不全局排序。
@@ -19,7 +20,7 @@
  */
 import { useMemo } from 'react';
 import { AssetWaterfallItem } from './AssetWaterfallItem';
-import { getGridDensity, useViewGridColumns } from '../hooks/use-view-grid-columns';
+import { getGridDensity, getGridGap, useViewGridColumns } from '../hooks/use-view-grid-columns';
 import type { Asset } from '../api/types';
 import type { GridDensity } from '../hooks/use-view-grid-columns';
 
@@ -68,8 +69,8 @@ export function AssetWaterfallList({
   const cols = variant === 'small' ? gridCols.small : gridCols.large;
   // 密度三档(方案 §5.2):≤6 列 normal 与现状像素一致;7-12 列 compact;13-20 列 dense
   const density: GridDensity = getGridDensity(cols);
-  // 网格与列内 flex 共用的间距:normal 12 / compact 8 / dense 6
-  const gap = density === 'normal' ? 12 : density === 'compact' ? 8 : 6;
+  // 网格与列内 flex 共用的间距:normal 12 / compact 8 / dense 6(映射收敛在 hook 的 getGridGap)
+  const gap = getGridGap(density);
 
   // 列分配(贪心最短列优先):index 随瓦片绑定,onOpen(index) 语义与 AssetCardList
   // 同(原 assets 数组下标),瀑布流列序不改变详情 Drawer 的 ‹ n/N › 切张顺序
