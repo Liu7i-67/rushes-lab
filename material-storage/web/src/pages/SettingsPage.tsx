@@ -1,7 +1,7 @@
 /**
  * /settings — 账号设置页(2026-11-19 设置页 MCP 收拢方案 F1/F3/D4/D7)。
  *
- * 结构 = 页头「设置」+ 三个区块:
+ * 结构 = 页头「设置」+ 四个区块:
  * - 「账号与安全」(2026-11-20 方案 §6.4):手机号当前值(完整号;未绑定灰 Tag)
  *   +「绑定手机 / 更换手机」按钮 → Modal(归一化预校验 + 验证码 + SendCodeButton;
  *   成功 invalidateQueries(['me']) 由 useBindPhone 承担);
@@ -10,21 +10,33 @@
  *   开启后进入项目时所有文件夹树默认收拢,点击箭头逐层展开,选择弹窗
  *   同样生效;生效时机 D4 = 下一次挂载(重进项目 / 重开弹窗),切换本身
  *   即时持久化到服务端;
+ * - 「视图展示配置」(2026-12-18 方案 §5.5):PC 端小图(默认 5)/大图(默认 2)
+ *   瀑布流每行数量 1-20 整数,仅存浏览器本地(localStorage key
+ *   ms-pc-view-grid-columns,走 hooks/use-view-grid-columns.ts,跨标签页
+ *   实时同步);合法整数即时落盘,清空回退、失焦/回车钳制越界值;
+ *   「恢复默认」当前已是默认值时置灰;仅 PC 视口(!compact)渲染,移动端隐藏;
  * - 「MCP / AI 接入」:入口卡片「访问令牌(Personal Access Token)」,
  *   整卡可点 → /settings/mcp(令牌管理本体收拢到二级页 SettingsMcpPage;
  *   旧注释「令牌管理只做 Web」随 App 端 PAT 管理上线作废)。
  * 入口:UserMenu「设置」/ PC AppHeader 齿轮图标 / 移动端「更多 → 设置」。
  */
 import type { CSSProperties } from 'react';
-import { useRef, useState } from 'react';
-import { App, Button, Form, Input, Modal, Space, Switch, Tag } from 'antd';
+import { useEffect, useRef, useState } from 'react';
+import { App, Button, Form, Input, InputNumber, Modal, Space, Switch, Tag } from 'antd';
 import { useNavigate } from 'react-router-dom';
-import { ChevronRight, FolderTree, KeyRound, Smartphone } from 'lucide-react';
+import { ChevronRight, FolderTree, KeyRound, LayoutGrid, Smartphone } from 'lucide-react';
 import { errorMessage, retryAfterOf } from '../api/client';
 import { useBindPhone, useMe, useSendPhoneCode } from '../api/hooks';
 import { useUpdateUserPreferences, useUserPreferences } from '../api/prefs';
 import { SendCodeButton } from '../components/SendCodeButton';
 import type { SendCodeButtonHandle } from '../components/SendCodeButton';
+import {
+  clampGridCols,
+  DEFAULT_VIEW_GRID_COLUMNS,
+  useViewGridColumns,
+  VIEW_GRID_COLS_MAX,
+  VIEW_GRID_COLS_MIN,
+} from '../hooks/use-view-grid-columns';
 import { isValidPhone, normalizePhone } from '../lib/phone';
 import { useCompactViewport } from '../lib/use-viewports';
 
@@ -41,6 +53,51 @@ export default function SettingsPage() {
   const navigate = useNavigate();
   const compact = useCompactViewport();
   const { message } = App.useApp();
+
+  // 视图展示配置(2026-12-18 方案 §5.5):hooks 一律置顶无条件调用
+  // (useCompactViewport 约定,严禁放进下方 !compact 条件分支内)。
+  const [gridCols, updateGridCols, resetGridCols] = useViewGridColumns();
+  const [smallDraft, setSmallDraft] = useState<number | null>(gridCols.small);
+  const [largeDraft, setLargeDraft] = useState<number | null>(gridCols.large);
+
+  // 外部变化(跨标签页 storage 同步 / 恢复默认)时同步输入框草稿值:
+  // 订阅外部 store 的有意回写,草稿非派生值,豁免 cascading 警告
+  // (照 RequestLinkCreateModal 先例:块级 disable + 注释说明)
+  /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    setSmallDraft(gridCols.small);
+    setLargeDraft(gridCols.large);
+  }, [gridCols.small, gridCols.large]);
+  /* eslint-enable react-hooks/set-state-in-effect */
+
+  const isDefault = gridCols.small === DEFAULT_VIEW_GRID_COLUMNS.small
+    && gridCols.large === DEFAULT_VIEW_GRID_COLUMNS.large;
+
+  // 合法整数(1-20)立即持久化;清空或输入中途暂不打断用户键盘输入
+  const handleColChange = (field: 'small' | 'large', val: number | null) => {
+    if (field === 'small') setSmallDraft(val);
+    else setLargeDraft(val);
+    if (typeof val === 'number' && Number.isInteger(val)
+        && val >= VIEW_GRID_COLS_MIN && val <= VIEW_GRID_COLS_MAX) {
+      updateGridCols({ [field]: val });
+    }
+  };
+
+  // 失焦/回车:越界值钳制到 [1,20];清空则回退当前已保存值
+  const handleColCommit = (field: 'small' | 'large') => {
+    const draft = field === 'small' ? smallDraft : largeDraft;
+    const current = gridCols[field];
+    if (draft === null || !Number.isFinite(draft)) {
+      // 清空后失焦 → 回退到当前已保存值
+      if (field === 'small') setSmallDraft(current);
+      else setLargeDraft(current);
+      return;
+    }
+    const clamped = clampGridCols(draft, current);
+    if (field === 'small') setSmallDraft(clamped);
+    else setLargeDraft(clamped);
+    updateGridCols({ [field]: clamped });
+  };
 
   // F3:偏好读写走 api/prefs.ts 固定契约;乐观更新 + 失败回滚由 mutation 契约
   // 承担,这里只负责失败 Toast(Switch 值随缓存回滚自动回弹)。
@@ -115,6 +172,42 @@ export default function SettingsPage() {
     display: 'block', marginTop: 3, fontSize: 12, lineHeight: 1.5,
     color: 'var(--ms-ink-muted)',
   };
+  // 「视图展示配置」两行配置项的行样式(标签 + 默认值提示 + 数量输入框)
+  const colRowStyle: CSSProperties = {
+    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
+  };
+  const colRowLabelStyle: CSSProperties = {
+    display: 'block', fontSize: 13, color: 'var(--ms-ink)',
+  };
+  const colRowHintStyle: CSSProperties = {
+    display: 'block', marginTop: 2, fontSize: 12, color: 'var(--ms-ink-muted)',
+  };
+
+  // 两行配置项共用渲染(小图 / 大图每行数量):合法整数即时落盘,
+  // 失焦/回车钳制;changeOnWheel={false} 防页面滚轮误改数值;
+  // label htmlFor ↔ InputNumber id 关联(可访问性,id 由调用方传入)。
+  const renderColRow = (label: string, hint: string, field: 'small' | 'large', id: string) => (
+    <div style={colRowStyle}>
+      <label htmlFor={id} style={{ flex: 1, minWidth: 0 }}>
+        <span style={colRowLabelStyle}>{label}</span>
+        <span style={colRowHintStyle}>{hint}</span>
+      </label>
+      <InputNumber
+        id={id}
+        min={VIEW_GRID_COLS_MIN}
+        max={VIEW_GRID_COLS_MAX}
+        precision={0}
+        step={1}
+        changeOnWheel={false}
+        value={field === 'small' ? smallDraft : largeDraft}
+        onChange={(v) => handleColChange(field, v)}
+        onBlur={() => handleColCommit(field)}
+        onPressEnter={() => handleColCommit(field)}
+        suffix="张"
+        style={{ width: 110, flexShrink: 0 }}
+      />
+    </div>
+  );
 
   return (
     <div className="ms-enter">
@@ -185,6 +278,52 @@ export default function SettingsPage() {
           />
         </div>
       </section>
+
+      {/* 「视图展示配置」区块(2026-12-18 方案 §5.5):仅 PC 视口(!compact)渲染,
+          移动端隐藏;相关 hooks 已全部置顶,不在此分支内调用 */}
+      {!compact && (
+        <section style={{ marginBottom: 'var(--ms-sp-lg)' }}>
+          <BlockTitle>视图展示配置</BlockTitle>
+          <div style={{
+            marginTop: 12, maxWidth: 640, padding: '16px 20px',
+            background: 'var(--ms-surface)',
+            border: '1px solid var(--ms-hairline)',
+            borderRadius: 'var(--ms-radius-md)',
+          }}>
+            {/* 顶部说明行:图标盒 + 标题/说明 + 恢复默认 */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+              <span style={iconBoxStyle}>
+                <LayoutGrid size={20} strokeWidth={1.8} />
+              </span>
+              <span style={{ flex: 1, minWidth: 0 }}>
+                <span style={titleStyle}>每行展示数量</span>
+                <span style={descStyle}>
+                  自定义 PC 端小图、大图模式下每行展示的图片与文件夹数量(1–20),仅保存在当前浏览器本地,实时生效。
+                </span>
+              </span>
+              <Button
+                size="small"
+                style={{ flexShrink: 0 }}
+                disabled={isDefault}
+                onClick={() => {
+                  resetGridCols();
+                  message.success('已恢复默认视图配置');
+                }}
+              >
+                恢复默认
+              </Button>
+            </div>
+            {/* 两行配置项:小图 / 大图每行数量 */}
+            <div style={{
+              marginTop: 14, paddingTop: 14, rowGap: 12, display: 'grid',
+              borderTop: '1px solid var(--ms-hairline-soft)',
+            }}>
+              {renderColRow('小图模式每行数量', '默认 5', 'small', 'view-grid-cols-small')}
+              {renderColRow('大图模式每行数量', '默认 2', 'large', 'view-grid-cols-large')}
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 「MCP / AI 接入」区块(F1):入口卡片,整卡可点(照 AdminStatsPanelPage 模块卡片) */}
       <section>
