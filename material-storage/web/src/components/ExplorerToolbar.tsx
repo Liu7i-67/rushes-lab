@@ -12,6 +12,7 @@
  *    `重命名/移动/权限/删除`;混合勾选仅启用打包下载,其余隐藏并提示
  *    「批量编辑请仅勾选文件」。
  *  - 右区:三视图切换(FolderViewModeSwitch 复用)+ 新建文件夹 / 上传 / 刷新 /
+ *    重复文件(canCleanDuplicates 门控,打开项目级检测清理弹窗)/
  *    回收站(canSeeTrash + trashCount 徽标)/ 成员 / 删除项目(canDeleteProject + Popconfirm)。
  *
  * 职责边界:本组件不调任何 API、不持有业务状态;所有操作以回调 props 由页面注入。
@@ -20,7 +21,7 @@
  */
 import { Badge, Button, Checkbox, Popconfirm, Tooltip } from 'antd';
 import {
-  Archive, Download, FileText, FolderInput, FolderPlus, Key, Pencil,
+  Archive, CopyCheck, Download, FileText, FolderInput, FolderPlus, Key, Pencil,
   RotateCw, Tags, Trash2, Type, Upload, Users as UsersIcon,
 } from 'lucide-react';
 import type { CSSProperties } from 'react';
@@ -69,6 +70,10 @@ export interface ExplorerToolbarProps {
   onNewFolder: () => void;
   onUpload: () => void;
   onRefresh: () => void;
+  /** 重复文件检测入口显隐(页面按 is_duplicate_cleaner ?? is_system_admin 传;false 不渲染)。*/
+  canCleanDuplicates?: boolean;
+  /** 打开项目级重复文件检测/清理弹窗。*/
+  onOpenDuplicates?: () => void;
   /** 回收站入口显隐(页面按 canSeeTrash 传;false 不渲染)。*/
   canSeeTrash?: boolean;
   trashCount?: number;
@@ -148,6 +153,7 @@ export function ExplorerToolbar({
   onSelectAll, onClearSelection,
   viewMode, onViewModeChange,
   onNewFolder, onUpload, onRefresh,
+  canCleanDuplicates, onOpenDuplicates,
   canSeeTrash, trashCount, onTrash, onMembers, canDeleteProject, onDeleteProject,
   onBatchDownload, batchDownloadBusy, onInspect,
   onBatchTag, onBatchPrefix, onBatchMove, onBatchDelete,
@@ -337,6 +343,11 @@ export function ExplorerToolbar({
       <Button size="small" icon={<RotateCw size={13} strokeWidth={2} />} onClick={onRefresh}>
         刷新
       </Button>
+      {canCleanDuplicates && onOpenDuplicates && (
+        <Tooltip title="按文件内容哈希检测整个项目的重复文件">
+          <Button size="small" icon={<CopyCheck size={13} strokeWidth={2} />} onClick={onOpenDuplicates}>重复文件</Button>
+        </Tooltip>
+      )}
       {canSeeTrash && onTrash && (
         <Badge count={trashCount ?? 0} size="small" offset={[-4, 2]}>
           <Button size="small" icon={<Archive size={13} strokeWidth={2} />} onClick={onTrash}>

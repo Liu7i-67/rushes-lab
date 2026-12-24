@@ -27,6 +27,10 @@ export interface Me {
   // 此字段,消费侧用 `?? false` 回落(与 is_project_* 不同:旧后端本就无组级删除
   // 授权能力,回落 false 而非 is_system_admin;当前删除闸门实际走 Folder.my_delete_grant)。
   is_file_deleter?: boolean;
+  // 重复文件清理(2026-12-24 方案 §5.3):可在项目详情页工具栏检测与清理项目重复文件
+  // (口径 = is_system_admin ∨ 用户组 duplicate_cleaner)。可选 —— 旧后端无此字段,
+  // 消费侧用 `?? is_system_admin` 回落(检测/清理端点守门本就含 admin 直通)。
+  is_duplicate_cleaner?: boolean;
   // 统计面板(2026-11-06 方案 §3.2):可见「统计」入口(口径 = is_org_admin ∨
   // 用户组 stats_viewer,含系统 admin)。可选 —— 旧后端无此字段,消费侧用
   // `?? is_system_admin` 回落(照 is_folder_template_manager 惯例)。
@@ -162,6 +166,9 @@ export interface DirectoryGroup {
   // 删除文件/文件夹权限可授予用户组(2026-10-16):组级「删除文件与文件夹」权限回显
   // (仿 can_delete_project,真实态存 OpenFGA file_deleter tuple;旧后端无此字段 → undefined 视为 false)
   can_delete_files?: boolean;
+  // 重复文件清理(2026-12-24 方案 §5.4):组级「检测与清理重复文件」权限回显
+  // (仿 can_delete_files,真实态存 OpenFGA duplicate_cleaner tuple;旧后端无此字段 → undefined 视为 false)
+  can_clean_duplicates?: boolean;
   // 统计面板(2026-11-06 方案 §3.3):组级「查看统计面板」父权限回显
   // (真实态存 OpenFGA stats_viewer tuple;旧后端无此字段 → undefined 视为 false)
   can_view_stats?: boolean;
@@ -460,6 +467,75 @@ export interface AssetList {
   // 他夹 → null(不区分原因)。可选 —— 旧后端无此键,消费侧按「键存在且为 number」
   // 判读(FolderDetailPage 失败守卫②,兼容混合部署窗口)。
   locate_index?: number | null;
+}
+
+// ─── 项目重复文件检测与清理(2026-12-24 方案 §5.6;POST /api/v1/projects/{id}/duplicates/*)──
+/** 重复组内单文件明细(镜像后端 DuplicateAssetItem;uuid/datetime 均为 ISO 字符串)。*/
+export interface DuplicateAssetItem {
+  id: string;
+  folder_id: string;
+  folder_path: string;
+  filename: string;
+  size_bytes: number;
+  content_type: string | null;
+  created_at: string;
+  user_labels: string[];
+  notes: string | null;
+  is_sensitive: boolean;
+}
+
+/** 单个重复组(keep 恒为组内 created_at ASC, id ASC 最早一张;remove 为其余待删项)。*/
+export interface DuplicateGroupOut {
+  content_hash: string;
+  size_bytes: number;
+  keep: DuplicateAssetItem;
+  remove: DuplicateAssetItem[];
+  merged_labels: string[];
+  reclaimable_bytes: number;
+}
+
+/** 单条失败/跳过明细(reason 固定 ASCII 键:read_failed / sensitive_forbidden /
+ *  hash_mismatch / keep_not_earliest / not_found / wrong_project / purge_incomplete /
+ *  purge_failed / already_gone;scan.failed_assets 与 clean.skipped/failed 三处
+ *  按同一契约产出,勿改名)。*/
+export interface DuplicateFailedItem {
+  asset_id: string;
+  filename: string;
+  reason: string;
+}
+
+/** 检测响应(hashed_now_count = 本次懒计算并回写 content_hash 缓存的文件数)。*/
+export interface DuplicateScanOut {
+  project_id: string;
+  total_active_files: number;
+  candidate_files: number;
+  hashed_now_count: number;
+  duplicate_group_count: number;
+  duplicate_file_count: number;
+  reclaimable_bytes: number;
+  groups: DuplicateGroupOut[];
+  failed_assets: DuplicateFailedItem[];
+}
+
+/** 清理请求单组:keep + remove 须同 content_hash 且 keep 为组内最早一张(后端逐组重校验)。*/
+export interface DuplicateCleanGroupIn {
+  keep_asset_id: string;
+  remove_asset_ids: string[];
+  content_hash: string;
+}
+
+/** 清理请求体(总待删数后端有防御上限,超限拒绝)。*/
+export interface DuplicateCleanIn {
+  groups: DuplicateCleanGroupIn[];
+}
+
+/** 清理响应(skipped/failed 明细与 scan.failed_assets 同形)。*/
+export interface DuplicateCleanOut {
+  deleted_count: number;
+  reclaimed_bytes: number;
+  merged_group_count: number;
+  skipped: DuplicateFailedItem[];
+  failed: DuplicateFailedItem[];
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'revoked' | 'expired';

@@ -16,6 +16,12 @@
   POST/DELETE /projects/{id}/pin — 置顶/取消(均 204 幂等;守门 404 同口径;
                           不记 audit —— 决策 D3 私有 UI 偏好非关键操作)
   GET /projects 与详情回填 is_pinned,列表排序置顶优先(created_at desc)。
+  项目重复文件检测与清理(2026-12-24 方案 §5.6,POST 有副作用:懒计算 SHA-256
+  回写 content_hash 缓存 / 物理删除):
+  POST /projects/{id}/duplicates/scan — 守门 can_view + duplicate_cleaner 组开关
+                          (系统 admin 直通);项目级 Redis 锁 ms:dup_lock:{id}
+                          防重入(SET NX EX 300,token 比对释放,redis 异常降级放行)
+  POST /projects/{id}/duplicates/clean — 逐组后端重校验后物理删除(§5.5)
 """
 from __future__ import annotations
 
@@ -25,8 +31,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict
+from redis.asyncio import Redis
 from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
@@ -47,6 +54,7 @@ from app.deps import (
     get_current_user,
     get_is_system_admin,
     get_permissions,
+    get_presign,
     get_request_context,
     require_project_creator,
     require_project_deleter,
@@ -57,9 +65,11 @@ from app.models import (
     ProjectCreateIn,
     ProjectOut,
 )
+from app.services import duplicate_cleanup, duplicate_models
 from app.services.audit import AuditService
 from app.services.default_grants import apply_default_template_grants
 from app.services.folder_templates import apply_folder_template
+from app.services.org import user_is_org_duplicate_cleaner
 from app.services.permissions import (
     PermissionsService,
     ProjectRole,
@@ -67,6 +77,7 @@ from app.services.permissions import (
     is_already_exists_error,
     is_not_exists_error,
 )
+from app.services.presign import PresignService
 from app.services.subject_names import resolve_subject_names
 from app.services.user_provisioning import (
     ARTIST_GROUP_NAME,
@@ -1396,3 +1407,276 @@ async def revoke_project_grant(
         },
         **ctx,
     )
+
+
+# ─── 项目重复文件检测与清理(2026-12-24 方案 §5.5/§5.6)────────────────────────
+#
+# 与上面 CRUD 段隔离:业务流在 services/duplicate_cleanup.py,本段只做守门、
+# 防重入锁与契约映射。数据类名与服务层数据类同名(如 DuplicateAssetItem),
+# 故服务模块走 namespace import(duplicate_cleanup / duplicate_models)。
+
+
+class DuplicateAssetItem(BaseModel):
+    """重复组内单文件明细(前端 types.ts DuplicateAssetItem 逐字对齐)。"""
+
+    model_config = ConfigDict(from_attributes=True)  # 从 duplicate_models dataclass 直读
+
+    id: uuid.UUID
+    folder_id: uuid.UUID
+    folder_path: str
+    filename: str
+    size_bytes: int
+    content_type: str | None
+    created_at: datetime
+    user_labels: list[str]
+    notes: str | None
+    is_sensitive: bool
+
+
+class DuplicateGroupOut(BaseModel):
+    """单个重复组(keep 恒为组内 created_at ASC, id ASC 最早一张)。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    content_hash: str
+    size_bytes: int
+    keep: DuplicateAssetItem
+    remove: list[DuplicateAssetItem]
+    merged_labels: list[str]
+    reclaimable_bytes: int
+
+
+class DuplicateFailedItemOut(BaseModel):
+    """failed_assets / skipped / failed 统一形状(前端逐字契约,与 service 数据类同构)。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    asset_id: str
+    filename: str
+    reason: str
+
+
+class DuplicateScanOut(BaseModel):
+    """检测响应(hashed_now_count = 本次懒计算并回写 content_hash 缓存的文件数)。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    project_id: uuid.UUID
+    total_active_files: int
+    candidate_files: int
+    hashed_now_count: int
+    duplicate_group_count: int
+    duplicate_file_count: int
+    reclaimable_bytes: int
+    groups: list[DuplicateGroupOut]
+    failed_assets: list[DuplicateFailedItemOut]
+
+
+class DuplicateCleanGroupIn(BaseModel):
+    """清理入参单组(keep/remove 须同 content_hash 且 keep 为组内最早,后端重校验)。"""
+
+    keep_asset_id: uuid.UUID
+    remove_asset_ids: list[uuid.UUID]
+    content_hash: str
+
+
+class DuplicateCleanIn(BaseModel):
+    """清理请求体(总待删数有防御上限,防单请求超长超时)。"""
+
+    groups: list[DuplicateCleanGroupIn]
+
+
+class DuplicateCleanOut(BaseModel):
+    """清理响应(skipped/failed 明细与 scan.failed_assets 同形)。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    deleted_count: int
+    reclaimed_bytes: int
+    merged_group_count: int
+    skipped: list[DuplicateFailedItemOut]
+    failed: list[DuplicateFailedItemOut]
+
+
+# 防重入锁(§5.6):同项目 scan/clean 共用一把,防并发双份 HDD 哈希或清理竞态;
+# SET NX EX 300 + token 比对再删;redis 缺失/异常降级放行不阻断业务
+# (subscription_notify.py:110-113 同口径)
+_DUP_LOCK_TTL_SECONDS = 300
+# 全角逗号为方案 §5.6 钉死 409 文案(前端 ProjectDuplicatesModal CONFLICT_TIP 同字面量)
+_DUP_LOCK_CONFLICT = "该项目正在执行重复文件检测或清理，请稍候"  # noqa: RUF001
+# 单次清理待删文件防御上限(§5.6,防单请求超长超时)
+_DUP_CLEAN_MAX_REMOVES = 500
+
+
+def _dup_lock_key(project_id: uuid.UUID) -> str:
+    return f"ms:dup_lock:{project_id}"
+
+
+async def _acquire_dup_lock(
+    redis: Redis[Any] | None, project_id: uuid.UUID,
+) -> str | None:
+    """抢项目级锁:返回释放用 token(降级放行时为未落库 token,释放自然 no-op);
+    None = 他人持锁 → 调用方 409。"""
+    token = uuid.uuid4().hex
+    if redis is None:
+        return token
+    try:
+        acquired = await redis.set(
+            _dup_lock_key(project_id), token, nx=True, ex=_DUP_LOCK_TTL_SECONDS,
+        )
+    except Exception as e:
+        log.warning("dup lock acquire redis fail (degrade=proceed) project=%s: %s",
+                    project_id, e)
+        return token
+    return token if acquired else None
+
+
+async def _release_dup_lock(redis: Redis[Any] | None, project_id: uuid.UUID, token: str) -> None:
+    """GET == token 才 DEL(防误删他人锁;TTL 兜底进程崩溃残留键)。"""
+    if redis is None:
+        return
+    try:
+        key = _dup_lock_key(project_id)
+        if await redis.get(key) == token:
+            await redis.delete(key)
+    except Exception as e:
+        log.warning("dup lock release redis fail project=%s: %s", project_id, e)
+
+
+async def _load_duplicate_cleanable_project(
+    db: AsyncSession,
+    permissions: PermissionsService,
+    audit: AuditService,
+    user: CurrentUser,
+    project_id: uuid.UUID,
+    *,
+    is_system_admin: bool,
+    ctx: dict[str, Any],
+) -> None:
+    """duplicates/scan 与 /clean 两端点共同守门(同口径,照 get_project 先例):
+
+    存在且未删(已删对所有人 404 深隐藏,F6.4)→ can_view(系统 admin 直通,
+    public 项目免 check)→ 非系统 admin 还须持组织级 duplicate_cleaner 组开关
+    (§5.5;开关半边由 org.user_is_org_duplicate_cleaner 解析 default org)。
+    """
+    project = await db.get(Project, project_id)
+    if not project or project.deleted_at is not None:
+        raise HTTPException(404, "project not found")
+
+    if not is_system_admin and project.visibility != "public":
+        allowed = await permissions.check(
+            user_subject=user.subject,
+            relation="can_view",
+            object_type="project",
+            object_id=str(project_id),
+        )
+        if not allowed:
+            await audit.write(
+                event_type="access_denied",
+                actor_user_id=user.id,
+                target_project_id=project_id,
+                details={"action": "project_duplicates", "reason": "openfga can_view false"},
+                **ctx,
+            )
+            raise HTTPException(403, "no permission to view project")
+
+    if not is_system_admin and not await user_is_org_duplicate_cleaner(
+        permissions, db, user_id=str(user.id),
+    ):
+        await audit.write(
+            event_type="access_denied",
+            actor_user_id=user.id,
+            target_project_id=project_id,
+            details={"action": "project_duplicates", "reason": "duplicate_cleaner false"},
+            **ctx,
+        )
+        raise HTTPException(403, "no permission to clean project duplicates")
+
+
+@router.post("/{project_id}/duplicates/scan", response_model=DuplicateScanOut)
+async def scan_project_duplicates(
+    project_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    permissions: PermissionsService = Depends(get_permissions),
+    presign: PresignService = Depends(get_presign),
+    audit: AuditService = Depends(get_audit),
+    user: CurrentUser = Depends(get_current_user),
+    is_system_admin: bool = Depends(get_is_system_admin),
+    ctx: dict[str, Any] = Depends(get_request_context),
+) -> DuplicateScanOut:
+    """检测整个项目重复文件(方案 §5.6):size 预过滤 + 懒计算 SHA-256 回写
+    content_hash 缓存(有副作用故用 POST);返回重复组明细供弹窗预览。
+    非 admin 自动排除敏感目录(统计与明细一并,零泄露)。"""
+    await _load_duplicate_cleanable_project(
+        db, permissions, audit, user, project_id,
+        is_system_admin=is_system_admin, ctx=ctx,
+    )
+
+    redis: Redis[Any] | None = getattr(request.app.state, "redis", None)
+    token = await _acquire_dup_lock(redis, project_id)
+    if token is None:
+        raise HTTPException(409, _DUP_LOCK_CONFLICT)
+    try:
+        result = await duplicate_cleanup.scan_project_duplicates(
+            db, presign, project_id, is_system_admin=is_system_admin,
+        )
+    finally:
+        await _release_dup_lock(redis, project_id, token)
+
+    return DuplicateScanOut.model_validate(result)
+
+
+@router.post("/{project_id}/duplicates/clean", response_model=DuplicateCleanOut)
+async def clean_project_duplicates(
+    project_id: uuid.UUID,
+    payload: DuplicateCleanIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    permissions: PermissionsService = Depends(get_permissions),
+    presign: PresignService = Depends(get_presign),
+    audit: AuditService = Depends(get_audit),
+    user: CurrentUser = Depends(get_current_user),
+    is_system_admin: bool = Depends(get_is_system_admin),
+    ctx: dict[str, Any] = Depends(get_request_context),
+) -> DuplicateCleanOut:
+    """清理项目重复文件(方案 §5.6):逐组后端重校验(归属/敏感/哈希/最早)→
+    先合并 user_labels → 逐个物理删除(不可恢复,不进回收站)。"""
+    await _load_duplicate_cleanable_project(
+        db, permissions, audit, user, project_id,
+        is_system_admin=is_system_admin, ctx=ctx,
+    )
+
+    if not payload.groups:
+        raise HTTPException(400, "groups 不能为空")
+    for group in payload.groups:
+        if not group.remove_asset_ids:
+            raise HTTPException(400, "每组 remove_asset_ids 不能为空")
+    total_removes = sum(len(g.remove_asset_ids) for g in payload.groups)
+    if total_removes > _DUP_CLEAN_MAX_REMOVES:
+        raise HTTPException(400, "单次最多清理 500 个文件")
+
+    redis: Redis[Any] | None = getattr(request.app.state, "redis", None)
+    token = await _acquire_dup_lock(redis, project_id)
+    if token is None:
+        raise HTTPException(409, _DUP_LOCK_CONFLICT)
+    try:
+        result = await duplicate_cleanup.clean_project_duplicates(
+            db, permissions, presign, audit,
+            project_id=project_id,
+            groups=[
+                duplicate_models.DuplicateCleanGroupIn(
+                    keep_asset_id=g.keep_asset_id,
+                    remove_asset_ids=list(g.remove_asset_ids),
+                    content_hash=g.content_hash,
+                )
+                for g in payload.groups
+            ],
+            actor_user_id=user.id,
+            is_system_admin=is_system_admin,
+            ctx=ctx,
+        )
+    finally:
+        await _release_dup_lock(redis, project_id, token)
+
+    return DuplicateCleanOut.model_validate(result)

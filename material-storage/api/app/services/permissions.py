@@ -72,6 +72,10 @@ USER_DIRECT_RELATIONS: tuple[tuple[str, str], ...] = (
     ("organization", "usage_stats_viewer"),
     # ("organization", "upload_stats_viewer"):组级「文件上传数量统计」子开关防御项(同上)
     ("organization", "upload_stats_viewer"),
+    # ("organization", "duplicate_cleaner"):组级「重复文件检测与清理」开关防御项
+    # (2026-12-24 项目重复文件清理方案 §5.3,照 file_deleter 先例维持「每个组级
+    # flag 都有防御项」不变量);未部署时同样被 continue 容错,不炸
+    ("organization", "duplicate_cleaner"),
     ("department", "member"),
     ("group", "member"),
     ("project", "admin"),
@@ -690,6 +694,23 @@ class PermissionsService:
         return await self.check(
             user_subject=f"user:{user_id}",
             relation="file_deleter",
+            object_type="organization",
+            object_id=organization_tenant_key,
+        )
+
+    async def is_org_duplicate_cleaner(
+        self, *, user_id: str, organization_tenant_key: str
+    ) -> bool:
+        """FGA 半边:organization#duplicate_cleaner check(组开关经 group#member 展开)。
+
+        仿 is_org_file_deleter(2026-12-24 项目重复文件清理方案 §5.3):本方法只是
+        check 半边 —— 应用层守门完整口径 = is_system_admin 或 (本方法 且 对象
+        can_view 且非 admin 另排除 sensitive 目录);/me 回显口径 =
+        is_system_admin 或本方法(不含 org admin 直通,与 file_deleter 同款)。
+        """
+        return await self.check(
+            user_subject=f"user:{user_id}",
+            relation="duplicate_cleaner",
             object_type="organization",
             object_id=organization_tenant_key,
         )
