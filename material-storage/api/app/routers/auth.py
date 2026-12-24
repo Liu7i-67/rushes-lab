@@ -167,6 +167,8 @@ async def me(
     is_folder_template_manager = False
     is_artist_account_creator = False
     is_file_deleter = False
+    # 组级「重复文件检测与清理」flag(2026-12-24 项目重复文件清理方案 §5.3)
+    is_duplicate_cleaner = False
     # 组级统计三 flag(2026-11-06 统计面板方案 §3.2):父 stats_viewer 仅控面板
     # 入口;两子 flag 守门口径 = is_org_admin ∨ (stats_viewer ∧ 子)
     is_stats_viewer = False
@@ -193,13 +195,14 @@ async def me(
         is_folder_template_manager = bool(is_system_admin)
         is_artist_account_creator = bool(is_system_admin)
         is_file_deleter = bool(is_system_admin)
+        is_duplicate_cleaner = bool(is_system_admin)
         is_stats_viewer = bool(is_system_admin)
         is_usage_stats_viewer = bool(is_system_admin)
         is_upload_stats_viewer = bool(is_system_admin)
         if not is_system_admin:
             (
                 creator_r, deleter_r, tmpl_r, artist_r, file_del_r,
-                stats_r, usage_r, upload_r,
+                dup_cleaner_r, stats_r, usage_r, upload_r,
             ) = await asyncio.gather(
                 _me_flag_check(perms.is_org_project_creator(
                     user_id=str(user.id), organization_tenant_key=tenant_key,
@@ -214,6 +217,9 @@ async def me(
                     user_id=str(user.id), organization_tenant_key=tenant_key,
                 )),
                 _me_flag_check(perms.is_org_file_deleter(
+                    user_id=str(user.id), organization_tenant_key=tenant_key,
+                )),
+                _me_flag_check(perms.is_org_duplicate_cleaner(
                     user_id=str(user.id), organization_tenant_key=tenant_key,
                 )),
                 _me_flag_check(perms.is_org_stats_viewer(
@@ -244,6 +250,12 @@ async def me(
             # 不借本需求扩大;对资产的完整删除守门另需对象 can_view 且非 sensitive
             # (见 assets.py / folders.py),本字段只是前端闸门的开关半边
             is_file_deleter = file_del_r
+            # 组级「重复文件检测与清理」权限(2026-12-24 方案 §5.3):口径 =
+            # is_system_admin 或 organization#duplicate_cleaner(组开关经
+            # group#member 展开)。**不含** org admin 直通,与 is_file_deleter
+            # 同款;对象级守门(can_view 且非 admin 排除 sensitive)在
+            # projects /duplicates 路由,本字段只是前端闸门的开关半边
+            is_duplicate_cleaner = dup_cleaner_r
             # 组级「统计面板」父权限(2026-11-06 统计面板方案 §3.2):
             # is_org_admin ∨ check(organization#stats_viewer);结果只算一次
             is_stats_viewer = stats_r
@@ -308,6 +320,10 @@ async def me(
         # (is_system_admin or organization#file_deleter,不含 org admin 直通);
         # 前端闸门用
         "is_file_deleter": is_file_deleter,
+        # 组级「重复文件检测与清理」权限(2026-12-24 方案 §5.3):与守门开关半边
+        # 同口径(is_system_admin or organization#duplicate_cleaner,不含 org
+        # admin 直通);前端闸门用(前端回落 is_duplicate_cleaner ?? is_system_admin)
+        "is_duplicate_cleaner": is_duplicate_cleaner,
         # 组级「统计面板」父权限(2026-11-06 统计面板方案 §3.2):与守门口径一致
         # (is_org_admin 或 organization#stats_viewer);仅控面板入口,前端三态门
         # is_stats_viewer ?? is_system_admin 消费

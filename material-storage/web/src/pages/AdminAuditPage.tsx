@@ -23,11 +23,12 @@ import type { AuditEvent } from '../api/types';
 dayjs.extend(relativeTime);
 dayjs.locale('zh-cn');
 
-// event_type 过滤下拉 = 后端写入全集 71 项 + 「全部」,共 72 行。
+// event_type 过滤下拉 = 后端写入全集 72 项 + 「全部」,共 73 行。
 // (原注释「64 项/65 行」是 2026-10-30 MCP 素材服务时的实数;2026-11-20 手机号绑定/
 // 短信找回密码批次 +5:phone_code_sent / sms_send_failed / phone_bound /
 // phone_reset_denied / password_reset_via_phone;2026-12-03 项目订阅批次 +1:
-// subscription_changed;2026-12-07 成员认领批次 +1:user_claimed,按本数组实数同步。)
+// subscription_changed;2026-12-07 成员认领批次 +1:user_claimed;2026-12-24 重复
+// 文件清理批次 +1:project_duplicates_cleaned,按本数组实数同步。)
 // 更早的「61 项/62 行」是 2026-10-28 风控模块口径、「55 项/56 行」是 2026-10-14
 // 口径,均已作废;后续随包回填须同步本数。
 // 注意:Select 未开 tags 模式,showSearch 只能在既有选项里搜,输不了自定义值 —
@@ -40,6 +41,8 @@ const EVENT_TYPES = [
   'access_denied',
   'project_created', 'project_deleted', 'project_restored',
   'project_member_added', 'project_member_removed',
+  // 重复文件清理(2026-12-24 方案 §5.5;labels.ts EVENT_TYPE_LABEL 两处同步)
+  'project_duplicates_cleaned',
   // 成员认领(2026-12-07 方案 F8;labels.ts EVENT_TYPE_LABEL 两处同步)
   'user_created', 'user_updated', 'user_claimed',
   'group_member_added', 'group_member_removed',
@@ -168,6 +171,15 @@ const DETAIL_KEY_LABEL: Record<string, string> = {
   new_created_by_name: '新创建人姓名',
   old: '原值',
   new: '新值',
+  // 重复文件清理(2026-12-24 方案 §5.5):project_duplicates_cleaned 汇总键 +
+  // asset_purged(source=duplicate_cleanup)明细键 kept_asset_id / content_hash
+  group_count: '重复组数',
+  deleted_count: '删除文件数',
+  reclaimed_bytes: '释放字节',
+  failed_count: '失败数',
+  skipped_count: '跳过数',
+  kept_asset_id: '保留文件ID',
+  content_hash: '内容哈希',
 };
 
 export default function AdminAuditPage() {

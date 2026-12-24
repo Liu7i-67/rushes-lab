@@ -6,15 +6,17 @@
  * - 缺 key 时直接返回 raw token 不报错 — 兼容后端新增 event_type 没同步加 label 的情况
  * - keep mono 字体不变(advisor 决策:跟现有视觉一致性 > 中文渲染纯净)
  *
- * 后端 event_type 写入点全集共 71 种(2026-12-07 实数;成员认领批次 +1:
- * user_claimed;上一批 2026-12-03 项目订阅 +1: subscription_changed;再上一批
+ * 后端 event_type 写入点全集共 72 种(2026-12-24 实数;重复文件清理批次 +1:
+ * project_duplicates_cleaned;上一批 2026-12-07 成员认领批次 +1:
+ * user_claimed;再上一批 2026-12-03 项目订阅 +1: subscription_changed;再上一批
  * 2026-11-20 手机号绑定/短信找回密码 +5:
  * phone_code_sent / sms_send_failed / phone_bound / phone_reset_denied /
- * password_reset_via_phone)。本映射表 75 键 = 71 真实 + 4 个历史死键
+ * password_reset_via_phone)。本映射表 76 键 = 72 真实 + 4 个历史死键
  * (approval_card_updated / approval_notified / asset_tag_updated / invite_notified
  * —— 只用于历史行展示、不在过滤下拉,勿删)。
  * 口径演变:55(2026-10-14 及之前;原算式 22+33)→ 61(2026-10-28 风控)→
- * 64(2026-10-30 MCP)→ 69(2026-11-20 手机号)→ 70(2026-12-03 订阅)→ 71 本批。全集清单见
+ * 64(2026-10-30 MCP)→ 69(2026-11-20 手机号)→ 70(2026-12-03 订阅)→
+ * 71(2026-12-07 认领)→ 72 本批。全集清单见
  * rushes-spec/material-storage/prod-observability-fix-plan.md 附录 A
  * (W1/W4/W5/W6、风控/MCP/手机号批次随后增补;旧口径「grep 全集 22 种
  * 2026-05-18」已过时,勿按它裁剪映射)
@@ -57,6 +59,9 @@ export const EVENT_TYPE_LABEL: Record<string, string> = {
   project_restored: '项目恢复',
   project_member_added: '项目成员添加',
   project_member_removed: '项目成员移除',
+  // ── 重复文件清理(2026-12-24 方案 §5.5):项目级一键检测与物理删除的汇总审计;
+  //    AdminAuditPage EVENT_TYPES 同步 ─────────────────────────────────────────
+  project_duplicates_cleaned: '项目重复文件清理',
   proxy_download: '代理下载',
   sensitive_folder_invited: '敏感目录邀请',
   sensitive_folder_revoked: '敏感目录权限撤销',

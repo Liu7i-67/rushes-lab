@@ -1011,6 +1011,10 @@ class DirectoryGroupOut(BaseModel):
     can_view_usage_stats: bool = False
     # 组级「文件上传数量统计」子开关(第 8 个 flag);守门口径同上合取
     can_view_upload_stats: bool = False
+    # 2026-12-24 项目重复文件清理方案 §5.4:组级「检测与清理重复文件」开关
+    # (第 9 个 flag),语义与 can_delete_files 完全一致;置位组织开关只对非
+    # sensitive 目录生效(守门在 projects /duplicates 路由)
+    can_clean_duplicates: bool = False
     # 用户模块组级授权(user-delegation,2026-11-15):本组被授权的目标组集合,
     # 读接口按 user_create_grants 真实态回显;ids 与 names 同序,按目标组名排序。
     # 空集合 = 未开放用户模块(授权态 = 集合非空,方案 D1 无独立 bool 开关)
@@ -1037,6 +1041,9 @@ class GroupCreateIn(BaseModel):
     can_view_usage_stats: bool = False
     # 2026-11-06:置位 = 写 organization#upload_stats_viewer tuple(文件上传数量统计子开关)
     can_view_upload_stats: bool = False
+    # 2026-12-24 项目重复文件清理方案 §5.4:置位 = 写 organization#duplicate_cleaner
+    # tuple(检测与清理重复文件)
+    can_clean_duplicates: bool = False
     # 用户模块组级授权(user-delegation §5.2):新建用户时可选择的目标组集合,
     # 落 user_create_grants 行(非 FGA,方案 D2);空 = 不开放用户模块。
     # 目标组存在性 / ≤50 校验在路由层(_load_groups_for_ids,422 带 invalid_group_ids)
@@ -1064,6 +1071,9 @@ class GroupUpdateIn(BaseModel):
     can_view_usage_stats: bool | None = None
     # 2026-11-06:tri-state 同 can_delete_project(None=不动 / true=写 / false=删)
     can_view_upload_stats: bool | None = None
+    # 2026-12-24 项目重复文件清理方案 §5.4:tri-state 同 can_delete_project
+    # (None=不动 / true=写 / false=删)
+    can_clean_duplicates: bool | None = None
     # 用户模块组级授权(user-delegation §5.2)tri-state(None=不动 / list=全量
     # 替换终态 / []=撤销授权);无 tri-state bool —— 授权态即集合非空(方案 D1)
     user_create_group_ids: list[uuid.UUID] | None = None
@@ -1089,7 +1099,7 @@ async def _read_flag_group_ids(
 ) -> set[uuid.UUID]:
     """定向 read default org 上指定 relation(project_creator / project_deleter /
     file_deleter / folder_template_manager / artist_account_creator / stats_viewer /
-    usage_stats_viewer / upload_stats_viewer)置位组 id 集合。
+    usage_stats_viewer / upload_stats_viewer / duplicate_cleaner)置位组 id 集合。
 
     **必须带 relation 过滤**:不带 relation 的全量 read 撞 OpenFGA read 单页上限
     (organization 上每个启用用户一条 #member tuple,百人级单页必漏);
@@ -1134,7 +1144,8 @@ async def _sync_group_org_flag(
     relation=project_creator(§2.2)/ project_deleter(F6.2)/ file_deleter(2026-10-16
     组删除授权)/ folder_template_manager(目录模板方案 §4.3)/ artist_account_creator
     (艺人账号内嵌方案 §4.3)/ stats_viewer / usage_stats_viewer / upload_stats_viewer
-    (2026-11-06 统计面板方案 §3.3;relation 由 store.fga.yaml model 声明,本路由只按既有
+    (2026-11-06 统计面板方案 §3.3)/ duplicate_cleaner(2026-12-24 项目重复文件清理
+    方案 §5.4;relation 由 store.fga.yaml model 声明,本路由只按既有
     tuple 格式写入/删除)。尽力而为,
     不 500(先例 create_directory_user 的 org member tuple):flag 读回展示的是真实
     tuple 状态,写失败仅 log.warning,管理员重试 PATCH 即补写。tuple 读写一律走
@@ -1288,6 +1299,8 @@ async def list_directory_groups(
     stats_ids = await _read_flag_group_ids(permissions, db, "stats_viewer")
     usage_stats_ids = await _read_flag_group_ids(permissions, db, "usage_stats_viewer")
     upload_stats_ids = await _read_flag_group_ids(permissions, db, "upload_stats_viewer")
+    # 2026-12-24 项目重复文件清理方案 §5.4:第 9 个 flag 同款读回(串行 FGA read 8→9 次)
+    dup_cleaner_ids = await _read_flag_group_ids(permissions, db, "duplicate_cleaner")
     grants_map = await _read_user_create_grants(db)
     return [
         DirectoryGroupOut(
@@ -1301,6 +1314,7 @@ async def list_directory_groups(
             can_view_stats=g.id in stats_ids,
             can_view_usage_stats=g.id in usage_stats_ids,
             can_view_upload_stats=g.id in upload_stats_ids,
+            can_clean_duplicates=g.id in dup_cleaner_ids,
             user_create_group_ids=[t for t, _n in grants_map.get(g.id, [])],
             user_create_group_names=[n for _t, n in grants_map.get(g.id, [])],
         )
@@ -1369,6 +1383,11 @@ async def create_directory_group(
         await _sync_group_org_flag(
             permissions, db, g.id, relation="upload_stats_viewer", enable=True,
         )
+    # 2026-12-24 项目重复文件清理方案 §5.4:同款置位
+    if payload.can_clean_duplicates:
+        await _sync_group_org_flag(
+            permissions, db, g.id, relation="duplicate_cleaner", enable=True,
+        )
     # 出参/审计的目标组序:按目标组名排序(与列表读回口径一致)
     ordered_grant_ids = sorted(grant_target_ids, key=lambda t: grant_targets[t].name)
     await audit.write(
@@ -1383,6 +1402,7 @@ async def create_directory_group(
                  "can_view_stats": payload.can_view_stats,
                  "can_view_usage_stats": payload.can_view_usage_stats,
                  "can_view_upload_stats": payload.can_view_upload_stats,
+                 "can_clean_duplicates": payload.can_clean_duplicates,
                  "user_create_group_ids": [str(t) for t in ordered_grant_ids]},
         request_ip=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
@@ -1407,6 +1427,7 @@ async def create_directory_group(
         can_view_stats=payload.can_view_stats,
         can_view_usage_stats=payload.can_view_usage_stats,
         can_view_upload_stats=payload.can_view_upload_stats,
+        can_clean_duplicates=payload.can_clean_duplicates,
         user_create_group_ids=ordered_grant_ids,
         user_create_group_names=[grant_targets[t].name for t in ordered_grant_ids],
     )
@@ -1518,6 +1539,16 @@ async def update_directory_group(
             permissions, db, group_id, relation="upload_stats_viewer",
             enable=payload.can_view_upload_stats,
         )
+    # 2026-12-24 项目重复文件清理方案 §5.4:duplicate_cleaner 同款 tri-state + 审计 {old,new}
+    dup_cleaner_old: bool | None = None
+    if payload.can_clean_duplicates is not None:
+        dup_cleaner_old = group_id in await _read_flag_group_ids(
+            permissions, db, "duplicate_cleaner",
+        )
+        await _sync_group_org_flag(
+            permissions, db, group_id, relation="duplicate_cleaner",
+            enable=payload.can_clean_duplicates,
+        )
     details: dict[str, object] = {"group_id": str(group_id), "name": g.name}
     if payload.can_create_project is not None:
         details["can_create_project"] = payload.can_create_project
@@ -1557,6 +1588,12 @@ async def update_directory_group(
     ):
         details["can_view_upload_stats"] = {"old": upload_stats_old,
                                             "new": payload.can_view_upload_stats}
+    if (
+        payload.can_clean_duplicates is not None
+        and payload.can_clean_duplicates != dup_cleaner_old
+    ):
+        details["can_clean_duplicates"] = {"old": dup_cleaner_old,
+                                           "new": payload.can_clean_duplicates}
     if payload.user_create_group_ids is not None:
         # F12:授权变更落审计 diff(仿 user_updated 的 groups_added 结构);
         # 传 [] 时 added=[]、removed=旧授权清单(撤销授权可追溯)
@@ -1614,6 +1651,13 @@ async def update_directory_group(
         out_upload_stats = group_id in await _read_flag_group_ids(
             permissions, db, "upload_stats_viewer",
         )
+    # 2026-12-24 项目重复文件清理方案 §5.4:第 9 个 flag 同款「入参带按入参 / 没带读真实态」
+    if payload.can_clean_duplicates is not None:
+        out_dup_cleaner = payload.can_clean_duplicates
+    else:
+        out_dup_cleaner = group_id in await _read_flag_group_ids(
+            permissions, db, "duplicate_cleaner",
+        )
     cnt = (await db.execute(
         select(func.count()).select_from(GroupMembership)
         .where(GroupMembership.group_id == group_id)
@@ -1633,6 +1677,7 @@ async def update_directory_group(
         can_view_stats=out_stats,
         can_view_usage_stats=out_usage_stats,
         can_view_upload_stats=out_upload_stats,
+        can_clean_duplicates=out_dup_cleaner,
         user_create_group_ids=[t for t, _n in out_grant_pairs],
         user_create_group_names=[n for _t, n in out_grant_pairs],
     )

@@ -39,6 +39,11 @@ name: material-storage-poc
 #      —— 「统计面板」父权限 + 「使用统计」/「文件上传数量统计」两子权限;三条相互
 #      独立(不写 derived 蕴含),应用层子模块守门 = is_org_admin ∨ (stats_viewer ∧ 子)
 #      合取防不一致 tuple;改后须重推 model
+#  12. 2026-12-24(项目重复文件检测与清理):organization 增 duplicate_cleaner: [user, group#member]
+#      —— 组级「允许检测与物理清理项目内重复文件」开关,与 file_deleter 同款模式;
+#      应用层守门 = is_system_admin ∨ check(duplicate_cleaner) ∧ 对象 can_view,
+#      且非系统 admin 一律排除 sensitive 目录(授权 ∧ 可见,sensitive 不穿透);
+#      改后须重推 model(见 api/scripts/openfga_write_model.sh)
 
 model: |
   model
@@ -84,6 +89,12 @@ model: |
       # can_view ∧ 非 sensitive)—— 授权 ∧ 可见(需求决策 #2),组织开关分支
       # 一律不适用 sensitive 资产/夹(决策 #3);系统 admin 恒可删由应用层直通保证
       define file_deleter: [user, group#member]
+      # 组级「检测与清理重复文件」权限(2026-12-24 项目重复文件检测与清理方案 §5.1):
+      # 同 file_deleter 模式 —— UI 只写组主体,组员判定由 check 自动展开 group#member;
+      # 应用层守门 = is_system_admin ∨ check(duplicate_cleaner) ∧ 对象 can_view,
+      # 且非系统 admin 一律排除 sensitive 目录(授权 ∧ 可见,sensitive 不穿透);
+      # 系统 admin 恒可由应用层直通保证
+      define duplicate_cleaner: [user, group#member]
       # 组级「统计面板」父权限(2026-11-06 统计面板方案 §3.1):同 project_creator
       # 模式 —— UI 只写组主体,组员判定由 check 自动展开 group#member;仅控面板
       # 入口,不单独授任何数据;应用层子模块守门 = is_org_admin ∨ (stats_viewer ∧ 子)

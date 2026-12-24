@@ -32,6 +32,9 @@
  * 每行左侧标题+问号提示、右侧 Switch,子项缩进挂父项下)——纯展示层重构,touched/
  * 级联复位/Form.useWatch/校验/initialValues 逐字保留;目标组多选换 GroupSearchSelect
  * (服务端检索防抖,本弹窗不再自挂 useDirectoryGroups)。
+ * 重复文件清理(2026-12-24 方案 §5.8):第 7 个组级开关「允许组成员检测与清理重复文件」
+ * (can_clean_duplicates,tri-state 同款;建组态与编辑态均展示,照 can_delete_files 形态)+
+ * 列表「可清重」徽标。
  */
 import {
   Alert, App, Button, Drawer, Empty, Form, Input, Modal, Popconfirm, Skeleton, Switch, Tooltip,
@@ -252,6 +255,17 @@ function GroupRow({ group }: { group: DirectoryGroup }) {
               }}>可删文件</span>
             </Tooltip>
           )}
+          {/* can_clean_duplicates 徽标(重复文件清理组授权;与「可删项目」同款 crimson 示危险操作) */}
+          {group.can_clean_duplicates && (
+            <Tooltip title="组内成员可在项目详情页工具栏检测并物理删除项目内重复文件(仅保留每组最早一张,不进回收站;敏感目录不在此列)">
+              <span style={{
+                padding: '1px 7px', fontSize: 10, letterSpacing: '0.04em',
+                fontFamily: 'var(--ms-font-mono)',
+                color: 'var(--ms-crimson)', background: 'var(--ms-crimson)14',
+                borderRadius: 3,
+              }}>可清重</span>
+            </Tooltip>
+          )}
           {/* 统计徽标(2026-11-06 方案 §3.3):任一 stats flag 置位即展示一枚「统计」
               (样式照「可建项目」;子权限详情在编辑弹窗可见,不逐枚加徽标防拥挤) */}
           {(group.can_view_stats || group.can_view_usage_stats || group.can_view_upload_stats) && (
@@ -336,6 +350,8 @@ function GroupFormModal({ open, onClose, group }: {
   const [artistFlagTouched, setArtistFlagTouched] = useState(false);
   // 删除文件/文件夹组授权(2026-10-16/F11):can_delete_files 同款 tri-state
   const [filesFlagTouched, setFilesFlagTouched] = useState(false);
+  // 重复文件清理(2026-12-24 方案 §5.8):can_clean_duplicates 同款 tri-state
+  const [dupCleanerTouched, setDupCleanerTouched] = useState(false);
   // 统计面板(2026-11-06 方案 §3.3):can_view_stats 父开关 + 两子开关 tri-state;
   // 父开关 true→false 转变瞬间的级联复位也会强制置两个子 touched(PATCH 显式发 false 清 tuple)
   const [statsFlagTouched, setStatsFlagTouched] = useState(false);
@@ -372,6 +388,7 @@ function GroupFormModal({ open, onClose, group }: {
           ...(artistFlagTouched
             ? { can_create_artist_account: v.can_create_artist_account === true } : {}),
           ...(filesFlagTouched ? { can_delete_files: v.can_delete_files === true } : {}),
+          ...(dupCleanerTouched ? { can_clean_duplicates: v.can_clean_duplicates === true } : {}),
           ...(statsFlagTouched ? { can_view_stats: v.can_view_stats === true } : {}),
           ...(usageStatsFlagTouched
             ? { can_view_usage_stats: v.can_view_usage_stats === true } : {}),
@@ -392,6 +409,7 @@ function GroupFormModal({ open, onClose, group }: {
           can_manage_folder_templates: v.can_manage_folder_templates === true,
           can_create_artist_account: v.can_create_artist_account === true,
           can_delete_files: v.can_delete_files === true,
+          can_clean_duplicates: v.can_clean_duplicates === true,
           // 统计面板三开关:新建 POST 全量传(方案 §3.3)
           can_view_stats: v.can_view_stats === true,
           can_view_usage_stats: v.can_view_usage_stats === true,
@@ -417,6 +435,7 @@ function GroupFormModal({ open, onClose, group }: {
           setFlagTouched(false); setDeleteFlagTouched(false);
           setFolderFlagTouched(false); setArtistFlagTouched(false);
           setFilesFlagTouched(false);
+          setDupCleanerTouched(false);
           setStatsFlagTouched(false);
           setUsageStatsFlagTouched(false); setUploadStatsFlagTouched(false);
           setUserCreateFlagTouched(false); setUserCreateIdsTouched(false);
@@ -439,6 +458,7 @@ function GroupFormModal({ open, onClose, group }: {
               can_manage_folder_templates: group.can_manage_folder_templates ?? false,
               can_create_artist_account: group.can_create_artist_account ?? false,
               can_delete_files: group.can_delete_files ?? false,
+              can_clean_duplicates: group.can_clean_duplicates ?? false,
               can_view_stats: group.can_view_stats ?? false,
               can_view_usage_stats: group.can_view_usage_stats ?? false,
               can_view_upload_stats: group.can_view_upload_stats ?? false,
@@ -450,6 +470,7 @@ function GroupFormModal({ open, onClose, group }: {
               can_manage_folder_templates: false,
               can_create_artist_account: false,
               can_delete_files: false,
+              can_clean_duplicates: false,
               can_view_stats: false,
               can_view_usage_stats: false,
               can_view_upload_stats: false,
@@ -539,6 +560,18 @@ function GroupFormModal({ open, onClose, group }: {
                      style={{ marginBottom: 0, flexShrink: 0 }}>
             <Switch checkedChildren="开" unCheckedChildren="关"
                     onChange={() => setFilesFlagTouched(true)} />
+          </Form.Item>
+        </SwitchRow>
+        {/* 重复文件清理第 7 开关(2026-12-24 方案 §5.8):建组态与编辑态均展示(后端
+            POST 同样接受 can_clean_duplicates);编辑态 tri-state 仅在用户改动过时才携带 */}
+        <SwitchRow label={switchLabel(
+          '允许组成员检测与清理重复文件',
+          '授予后可在项目详情页工具栏执行重复文件检测与物理删除(不进回收站,不可恢复;不含敏感目录;系统管理员始终拥有权限)',
+        )}>
+          <Form.Item name="can_clean_duplicates" valuePropName="checked"
+                     style={{ marginBottom: 0, flexShrink: 0 }}>
+            <Switch checkedChildren="开" unCheckedChildren="关"
+                    onChange={() => setDupCleanerTouched(true)} />
           </Form.Item>
         </SwitchRow>
 

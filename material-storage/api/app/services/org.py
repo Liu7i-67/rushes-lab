@@ -54,3 +54,29 @@ async def user_is_org_file_deleter(
     return await permissions.is_org_file_deleter(
         user_id=user_id, organization_tenant_key=tenant_key,
     )
+
+
+async def user_is_org_duplicate_cleaner(
+    permissions: PermissionsService,
+    db: AsyncSession,
+    *,
+    user_id: str,
+) -> bool:
+    """当前 user 是否持有 organization#duplicate_cleaner(组开关经 group#member 展开)。
+
+    2026-12-24「项目重复文件检测与一键清理」:projects /duplicates/scan 与
+    /duplicates/clean 守门的组开关半边 —— FGA check 由
+    PermissionsService.is_org_duplicate_cleaner 承担,本函数只补 default org
+    解析(逐字复用 user_is_org_file_deleter 的三步模式)。
+
+    default org 缺失 → False(开关分支不生效,主守门[系统 admin]照旧);
+    FGA 异常不上吞(与 user_is_org_file_deleter 同惯例:部署顺序保证 model 先
+    push,store.fga.yaml 变更须先跑 scripts/openfga_write_model.sh 重推)。
+    """
+    org = await get_default_organization(db)
+    if org is None:
+        return False
+    _, tenant_key = org
+    return await permissions.is_org_duplicate_cleaner(
+        user_id=user_id, organization_tenant_key=tenant_key,
+    )

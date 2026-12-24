@@ -166,6 +166,9 @@ class Asset(Base, TimestampMixin):
     minio_bucket: Mapped[str] = mapped_column(String(63), nullable=False)
     minio_key: Mapped[str] = mapped_column(String(1024), nullable=False)
     etag: Mapped[str | None] = mapped_column(String(128))
+    # SHA-256 内容哈希缓存(重复文件检测懒计算回写,迁移 2026_12_24_0028):分片
+    # 上传的 etag 是「各分片 MD5 再 MD5 + -分片数」,与内容/分片大小相关,不可判重
+    content_hash: Mapped[str | None] = mapped_column(String(64))
     minio_version_id: Mapped[str | None] = mapped_column(String(128))
     # 显式 BigInteger(对齐 migration 0001 的 bigint 列):裸 Mapped[int] 会被推导为
     # Integer,>2.1GB 资产 INSERT 参数按 int4 编码 → asyncpg OverflowError
@@ -192,6 +195,8 @@ class Asset(Base, TimestampMixin):
                          name="uq_asset_minio_object_version"),
         Index("ix_asset_folder_created", "folder_id", "created_at"),
         Index("ix_asset_filename", "filename"),
+        # 重复文件检测按 content_hash 聚合分组(迁移 2026_12_24_0028;可空列,懒计算回写)
+        Index("ix_asset_content_hash", "content_hash"),
         Index("ix_asset_user_labels", "user_labels", postgresql_using="gin"),
         Index("ix_asset_filename_trgm", "filename", postgresql_using="gin",
               postgresql_ops={"filename": "gin_trgm_ops"}),

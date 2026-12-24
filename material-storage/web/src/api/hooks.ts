@@ -36,6 +36,9 @@ import type {
   DirectoryUsersPage,
   DeletedProjectsPage,
   DownloadLink,
+  DuplicateCleanIn,
+  DuplicateCleanOut,
+  DuplicateScanOut,
   Folder,
   FolderSearchResult,
   FolderTemplate,
@@ -312,6 +315,36 @@ export const useCreateProject = () => {
       return (await http.post<ProjectCreated>('/api/v1/projects', payload)).data;
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ['projects'] }),
+  });
+};
+
+// ─── 项目重复文件检测与清理(2026-12-24 方案 §5.6/§5.7)────────────────────────
+// 用 POST 而非 GET:scan 会懒计算 SHA-256 并回写 assets.content_hash(有副作用)。
+// 不自动 invalidate:扫描期间的哈希回写只补缓存列,不改变任何可见列表数据
+// (文件/文件夹集合与排序均不变),打翻 ['assets'] / ['folders'] 缓存反而无意义。
+// 后端有项目级 Redis 锁防并发,拿不到锁返回 409 由调用方提示。
+export const useScanProjectDuplicates = (projectId: string) =>
+  useMutation({
+    mutationFn: async () =>
+      (await http.post<DuplicateScanOut>(
+        `/api/v1/projects/${projectId}/duplicates/scan`,
+      )).data,
+  });
+
+// 清理成功后失效 ['assets'] 与 ['folders']:物理删除改变文件列表与文件夹计数徽标
+// (标签合并到保留文件也随 ['assets'] 一起刷新)。
+export const useCleanProjectDuplicates = (projectId: string) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (body: DuplicateCleanIn) =>
+      (await http.post<DuplicateCleanOut>(
+        `/api/v1/projects/${projectId}/duplicates/clean`,
+        body,
+      )).data,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['assets'] });
+      qc.invalidateQueries({ queryKey: ['folders'] });
+    },
   });
 };
 
@@ -943,6 +976,9 @@ export const useCreateGroup = () => {
       // 删除文件/文件夹权限可授予用户组(2026-10-16):组级「删除文件与文件夹」开关
       // (同款 Create bool,缺省 false 服务端兜底;true 时写 file_deleter tuple)
       can_delete_files?: boolean;
+      // 重复文件清理(2026-12-24 方案 §5.4):组级「检测与清理重复文件」开关
+      // (同款 Create bool,缺省 false 服务端兜底;true 时写 duplicate_cleaner tuple)
+      can_clean_duplicates?: boolean;
       // 统计面板(2026-11-06 方案 §3.3):组级「查看统计面板」父开关 + 两子开关
       // (同款 Create bool,缺省 false 服务端兜底)
       can_view_stats?: boolean;
@@ -975,6 +1011,9 @@ export const useUpdateGroup = () => {
       can_create_artist_account?: boolean;
       // 删除文件/文件夹权限可授予用户组(2026-10-16):can_delete_files 同款 tri-state
       can_delete_files?: boolean;
+      // 重复文件清理(2026-12-24 方案 §5.4):can_clean_duplicates 同款 tri-state
+      // (undefined 省略 = None 不动;仅表单改动过时由调用方显式传入)
+      can_clean_duplicates?: boolean;
       // 统计面板(2026-11-06 方案 §3.3):can_view_stats 父开关 + 两子开关,同款 tri-state
       // (None 不动;父开关 true→false 的级联复位由页面显式发 false 清 tuple)
       can_view_stats?: boolean;

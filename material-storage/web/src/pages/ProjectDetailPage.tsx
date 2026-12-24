@@ -46,6 +46,7 @@ import { BatchMoveAssetsModal } from '../components/BatchMoveAssetsModal';
 import { BatchPrefixModal } from '../components/BatchPrefixModal';
 import { FolderTrashModal } from '../components/FolderTrashModal';
 import { MoveFolderModal } from '../components/MoveFolderModal';
+import { ProjectDuplicatesModal } from '../components/ProjectDuplicatesModal';
 import { ProjectMembersDrawer } from '../components/ProjectMembersDrawer';
 import { RenameFolderModal } from '../components/RenameFolderModal';
 import { RequestAccessModal } from '../components/RequestAccessModal';
@@ -271,6 +272,12 @@ export default function ProjectDetailPage() {
     && (!folder?.is_sensitive || !!me?.is_system_admin);
   const { data: trash } = useTrashAssets(activeFolderId ?? undefined, canSeeTrash);
   const trashCount = trash?.total ?? 0;
+
+  // 重复文件检测与清理(2026-12-24 方案 §5.9):PC 工具栏入口,权限 = 组级
+  // duplicate_cleaner 开关,旧后端无该可选字段时回落 is_system_admin 口径
+  // (检测/清理端点守门本就含 admin 直通)
+  const [duplicatesOpen, setDuplicatesOpen] = useState(false);
+  const canCleanDuplicates = !!me && (me.is_duplicate_cleaner ?? me.is_system_admin);
 
   // ── 目录导航统一出口(§5.5 第 21.1)──
   // compact 沿用 replace(FolderTree 选夹原行为);PC 浏览导航 push 浏览器历史栈
@@ -1321,6 +1328,8 @@ export default function ProjectDetailPage() {
         }}
         onUpload={() => { if (activeFolderId) upload.open(activeFolderId); }}
         onRefresh={() => { void refetchFolders(); refetch(); }}
+        canCleanDuplicates={canCleanDuplicates}
+        onOpenDuplicates={() => setDuplicatesOpen(true)}
         canSeeTrash={canSeeTrash}
         trashCount={trashCount}
         onTrash={() => setTrashOpen(true)}
@@ -1464,6 +1473,18 @@ export default function ProjectDetailPage() {
           index={previewIndex}
           onIndexChange={setPreviewIndex}
           canDownload={folder?.my_can_download}
+        />
+      )}
+
+      {/* 重复文件检测与清理(2026-12-24 方案 §5.9):入口仅在 PC 工具栏,compact
+          分支无工具栏故不挂载;清理成功后刷新文件夹计数徽标与当前目录文件列表 */}
+      {project && projectId && (
+        <ProjectDuplicatesModal
+          open={duplicatesOpen}
+          projectId={projectId}
+          projectName={project.name}
+          onClose={() => setDuplicatesOpen(false)}
+          onCleaned={() => { void refetchFolders(); refetch(); }}
         />
       )}
 
