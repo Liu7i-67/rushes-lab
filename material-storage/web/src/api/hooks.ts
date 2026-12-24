@@ -38,7 +38,8 @@ import type {
   DownloadLink,
   DuplicateCleanIn,
   DuplicateCleanOut,
-  DuplicateScanOut,
+  DuplicateScanStartOut,
+  DuplicateScanStatusOut,
   Folder,
   FolderSearchResult,
   FolderTemplate,
@@ -318,21 +319,41 @@ export const useCreateProject = () => {
   });
 };
 
-// ─── 项目重复文件检测与清理(2026-12-24 方案 §5.6/§5.7)────────────────────────
+// ─── 项目重复文件检测与清理(2026-12-24 方案 §5.6/§5.7;scan 异步作业化 §4.2/§4.6)─
 // 用 POST 而非 GET:scan 会懒计算 SHA-256 并回写 assets.content_hash(有副作用)。
-// 不自动 invalidate:扫描期间的哈希回写只补缓存列,不改变任何可见列表数据
-// (文件/文件夹集合与排序均不变),打翻 ['assets'] / ['folders'] 缓存反而无意义。
-// 后端有项目级 Redis 锁防并发,拿不到锁返回 409 由调用方提示。
+// scan 已异步作业化:POST 只向 arq 队列入队并立即返回 job_id(<1s,根治大项目首扫
+// 被客户端 30s axios 超时掐断的问题),哈希计算移入 ms-worker,结果经下方 status
+// 端点轮询获取。不自动 invalidate:扫描期间的哈希回写只补缓存列,不改变任何可见
+// 列表数据(文件/文件夹集合与排序均不变),打翻 ['assets'] / ['folders'] 缓存反而无意义。
 export const useScanProjectDuplicates = (projectId: string) =>
   useMutation({
     mutationFn: async () =>
-      (await http.post<DuplicateScanOut>(
+      (await http.post<DuplicateScanStartOut>(
         `/api/v1/projects/${projectId}/duplicates/scan`,
       )).data,
   });
 
+// GET scan/status/{job_id} — 扫描作业状态轮询(§4.2):running 每 2s 重查,终态
+// (done/failed/not_found)自动停;data 为 null(首轮网络失败/5xx,此后 data 恒为
+// undefined)也按 2s 续查,解除「首查即错后轮询死锁」(jobId 为 null = 未入队/
+// 弹窗已关,enabled 不发请求)。
+export const useScanProjectDuplicatesStatus = (projectId: string, jobId: string | null) =>
+  useQuery({
+    queryKey: ['project-duplicate-scan-status', projectId, jobId],
+    queryFn: async () =>
+      (await http.get<DuplicateScanStatusOut>(
+        `/api/v1/projects/${projectId}/duplicates/scan/status/${jobId}`,
+      )).data,
+    enabled: !!jobId,
+    // data == null(首轮失败)与 running 都续 2s;终态 false 停
+    refetchInterval: (query) =>
+      (query.state.data == null || query.state.data.state === 'running' ? 2_000 : false),
+  });
+
 // 清理成功后失效 ['assets'] 与 ['folders']:物理删除改变文件列表与文件夹计数徽标
-// (标签合并到保留文件也随 ['assets'] 一起刷新)。
+// (标签合并到保留文件也随 ['assets'] 一起刷新)。clean 保持同步物理删除语义,
+// 大项目/慢盘下可能远超 client 全局 30s 超时,该请求单独放大到 600s(per-request
+// 覆盖;服务端持锁直至删除完成,超时重试只会吃 409)。
 export const useCleanProjectDuplicates = (projectId: string) => {
   const qc = useQueryClient();
   return useMutation({
@@ -340,6 +361,7 @@ export const useCleanProjectDuplicates = (projectId: string) => {
       (await http.post<DuplicateCleanOut>(
         `/api/v1/projects/${projectId}/duplicates/clean`,
         body,
+        { timeout: 600_000 },
       )).data,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['assets'] });

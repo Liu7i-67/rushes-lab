@@ -504,7 +504,8 @@ export interface DuplicateFailedItem {
   reason: string;
 }
 
-/** 检测响应(hashed_now_count = 本次懒计算并回写 content_hash 缓存的文件数)。*/
+/** 检测响应(hashed_now_count = 本次懒计算并回写 content_hash 缓存的文件数;
+ *  scan 异步作业化后不再由 POST scan 直接返回,改经 status 轮询的 result 字段下发)。*/
 export interface DuplicateScanOut {
   project_id: string;
   total_active_files: number;
@@ -515,6 +516,22 @@ export interface DuplicateScanOut {
   reclaimable_bytes: number;
   groups: DuplicateGroupOut[];
   failed_assets: DuplicateFailedItem[];
+}
+
+/** POST scan 入队响应(scan 已异步作业化 §4.2:不再同步扫描,立即返回作业 id)。*/
+export interface DuplicateScanStartOut { job_id: string }
+
+/** 扫描作业进度(hashed = 已补算哈希文件数,total = 本轮需补算候选总数)。*/
+export interface DuplicateScanProgress { hashed: number; total: number }
+
+/** 扫描作业状态轮询响应(§4.2):done 时 result 与 DuplicateScanOut 同构;
+ *  failed 时 error='locked' 表示项目级锁被 clean 持有(前端走 409 同款文案);
+ *  not_found = 状态键已过期(TTL 3600s),需重新发起检测。*/
+export interface DuplicateScanStatusOut {
+  state: 'running' | 'done' | 'failed' | 'not_found';
+  progress: DuplicateScanProgress | null;
+  result: DuplicateScanOut | null;
+  error: string | null;
 }
 
 /** 清理请求单组:keep + remove 须同 content_hash 且 keep 为组内最早一张(后端逐组重校验)。*/
