@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -125,18 +126,38 @@ def _folder_path_for(
 # ─── 扫描 ─────────────────────────────────────────────────────────────────────
 
 
+def _emit_progress(
+    progress_cb: Callable[[int, int], None] | None, hashed: int, total: int,
+) -> None:
+    """progress 回调防炸封装(duplicate-scan-async 方案 §4.4):callback 异常只
+    log.warning,绝不中断扫描本身;cb 为 None 时零开销直通(既有同步路径零变化)。"""
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(hashed, total)
+    except Exception as e:
+        log.warning("dup scan progress_cb error: %s", e)
+
+
 async def scan_project_duplicates(
     db: AsyncSession,
     presign: PresignService,
     project_id: uuid.UUID,
     *,
     is_system_admin: bool,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> DuplicateScanResult:
     """三阶段扫描:SQL size 预过滤 → 候选懒计算 SHA-256 逐个回写缓存 → 分组排序。
 
     权限守门在路由层;本函数只按 is_system_admin 决定是否排除 sensitive 目录
     (§3.2 红线:非 admin 的统计数字与明细一并排除)。permissions 不入参:
     扫描路径无 FGA 调用(与 clean 不同,后者逐项重校验需 permissions purge)。
+
+    progress_cb(duplicate-scan-async 方案 §4.4,keyword-only 默认 None,向后兼容):
+    阶段 2 开始前回调 (0, total)(total = 本次需要算哈希的文件数,即已缓存命中
+    之外的 to_hash 长度);每成功算完并回写 commit 一个文件后回调 (hashed_now, total)。
+    语义为「本次需要计算的文件数」,不含缓存命中项;调用方(异步 job)自行节流
+    写 Redis。回调异常不影响扫描(_emit_progress 内部吞掉)。
     """
     scope = [] if is_system_admin else [Folder.is_sensitive.is_(False)]
     base_where = (
@@ -224,6 +245,8 @@ async def scan_project_duplicates(
     hashed_now = 0
     failed_assets: list[DuplicateFailedItem] = []
     to_hash = [c for c in candidates if c.content_hash is None]
+    # progress 首回调:total = 本次需要算哈希的候选数(缓存命中项不计入,§4.4)
+    _emit_progress(progress_cb, 0, len(to_hash))
     if to_hash:
         # as_completed + 主协程串行 commit:哈希并发 4,回写逐个落库(中断不丢已算)
         for coro in asyncio.as_completed([_hash_task(c) for c in to_hash]):
@@ -237,6 +260,7 @@ async def scan_project_duplicates(
             asset_by_id[cand.item.id].content_hash = digest
             hashed_now += 1
             await db.commit()
+            _emit_progress(progress_cb, hashed_now, len(to_hash))
 
     # ── 阶段 3:按 content_hash 分组(>=2),组内 (created_at, id) 升序 ──
     by_hash: dict[str, list[_Candidate]] = {}

@@ -20,6 +20,10 @@ tasks:
   - cleanup_batch_zips:cron 每 10 分钟清 derivatives/batch/ 超龄(>6h)批量包
     (形态粗筛 + Metadata kind 删除守卫;per-cron timeout=300,方案 §6.3)
   - mark_expired_approvals:cron 扫已过期 approval,改 status
+  - run_duplicate_scan_job(project_id, is_system_admin, actor_user_id):项目重复文件
+    检测异步 job(duplicate-scan-async 方案 §4.3;哈希计算移入 worker,状态键
+    ms:dup_scan:{job_id} 供前端轮询,防重入锁 ms:dup_lock:{project_id} 60s 续期;
+    timeout=3600/max_tries=1)
   - baidu_backup_run(task_id, expected_seq):百度网盘备份导入(方案 §6;per-function
     timeout=3600/max_tries=1 —— 不设 48h 级超时,in-progress TTL 按全部 function 的
     最大超时计算;55min 接力模式续跑)
@@ -1146,6 +1150,7 @@ from app.workers.batch_download import (  # noqa: E402
     generate_archive_download_zip,
     generate_batch_download_zip,
 )
+from app.workers.duplicate_scan import run_duplicate_scan_job  # noqa: E402
 
 _CRON_JOBS = [
     cron(mark_expired_approvals, minute=set(range(0, 60, 5))),
@@ -1200,6 +1205,12 @@ class WorkerSettings:
         # 第 8 条):与批量打包同规格 timeout=1800/max_tries=1 —— 同一把
         # _PACK_SEMAPHORE(2)、同一套锁闸与 retry:true 手动重试通道
         func(generate_archive_download_zip, timeout=1800, max_tries=1),
+        # 重复文件检测异步 job(duplicate-scan-async 方案 §4.3):timeout=3600/
+        # max_tries=1 —— prod 实测首扫 ≈30min(5,938 候选 @200 文件/分钟),3600s
+        # 留量级余量(锁 60s 续期覆盖全程);max_tries=1:状态键/锁按单次作业设计,
+        # 失败由用户重新发起检测,自动重试会与前端轮询语义叠加。注册漏了 =
+        # POST scan 入队后无消费者,前端轮询吃 not_found 直至状态键永不存在
+        func(run_duplicate_scan_job, timeout=3600, max_tries=1),
     ]
     cron_jobs = _CRON_JOBS
     # crons 别名:arq 本体只认 cron_jobs;契约测试按 WorkerSettings.crons 读取,

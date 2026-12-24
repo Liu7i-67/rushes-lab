@@ -16,20 +16,23 @@
   POST/DELETE /projects/{id}/pin — 置顶/取消(均 204 幂等;守门 404 同口径;
                           不记 audit —— 决策 D3 私有 UI 偏好非关键操作)
   GET /projects 与详情回填 is_pinned,列表排序置顶优先(created_at desc)。
-  项目重复文件检测与清理(2026-12-24 方案 §5.6,POST 有副作用:懒计算 SHA-256
-  回写 content_hash 缓存 / 物理删除):
+  项目重复文件检测与清理(2026-12-24 方案 §5.6;同日二次方案把 scan 异步作业化):
   POST /projects/{id}/duplicates/scan — 守门 can_view + duplicate_cleaner 组开关
-                          (系统 admin 直通);项目级 Redis 锁 ms:dup_lock:{id}
-                          防重入(SET NX EX 300,token 比对释放,redis 异常降级放行)
-  POST /projects/{id}/duplicates/clean — 逐组后端重校验后物理删除(§5.5)
+                          (系统 admin 直通);入队 ms-worker arq 作业
+                          run_duplicate_scan_job 后亚秒返回 {job_id} 供轮询,
+                          哈希计算与防重入锁 ms:dup_lock:{id} 均移入 worker job
+  GET  /projects/{id}/duplicates/scan/status/{job_id} — 轮询作业状态(读
+                          Redis ms:dup_scan:{job_id};running/done/failed/not_found)
+  POST /projects/{id}/duplicates/clean — 逐组后端重校验后物理删除(§5.5,同步不变)
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
@@ -1409,10 +1412,11 @@ async def revoke_project_grant(
     )
 
 
-# ─── 项目重复文件检测与清理(2026-12-24 方案 §5.5/§5.6)────────────────────────
+# ─── 项目重复文件检测与清理(2026-12-24 方案 §5.5/§5.6;scan 异步作业化 §4.2)────
 #
 # 与上面 CRUD 段隔离:业务流在 services/duplicate_cleanup.py,本段只做守门、
-# 防重入锁与契约映射。数据类名与服务层数据类同名(如 DuplicateAssetItem),
+# 锁辅助(仅 clean 用;scan 的锁由 ms-worker job 持有)与契约映射。
+# 数据类名与服务层数据类同名(如 DuplicateAssetItem),
 # 故服务模块走 namespace import(duplicate_cleanup / duplicate_models)。
 
 
@@ -1472,6 +1476,28 @@ class DuplicateScanOut(BaseModel):
     failed_assets: list[DuplicateFailedItemOut]
 
 
+class DuplicateScanStartOut(BaseModel):
+    """检测入队响应(job_id 供前端轮询 GET /duplicates/scan/status/{job_id})。"""
+
+    job_id: str
+
+
+class DuplicateScanProgress(BaseModel):
+    """检测作业实时进度(worker 节流回写 Redis)。"""
+
+    hashed: int
+    total: int
+
+
+class DuplicateScanStatusOut(BaseModel):
+    """检测作业状态(透传 Redis ms:dup_scan:{job_id};键缺失/过期 → not_found)。"""
+
+    state: Literal["running", "done", "failed", "not_found"]
+    progress: DuplicateScanProgress | None = None
+    result: DuplicateScanOut | None = None
+    error: str | None = None
+
+
 class DuplicateCleanGroupIn(BaseModel):
     """清理入参单组(keep/remove 须同 content_hash 且 keep 为组内最早,后端重校验)。"""
 
@@ -1498,7 +1524,9 @@ class DuplicateCleanOut(BaseModel):
     failed: list[DuplicateFailedItemOut]
 
 
-# 防重入锁(§5.6):同项目 scan/clean 共用一把,防并发双份 HDD 哈希或清理竞态;
+# 防重入锁(§5.6):同项目 clean 路由与 ms-worker 的 scan job 共用一把
+# (scan 已异步作业化,锁持方从路由改入 job;键 ms:dup_lock:{project_id} 不变),
+# 防并发双份 HDD 哈希或清理竞态;
 # SET NX EX 300 + token 比对再删;redis 缺失/异常降级放行不阻断业务
 # (subscription_notify.py:110-113 同口径)
 _DUP_LOCK_TTL_SECONDS = 300
@@ -1553,7 +1581,7 @@ async def _load_duplicate_cleanable_project(
     is_system_admin: bool,
     ctx: dict[str, Any],
 ) -> None:
-    """duplicates/scan 与 /clean 两端点共同守门(同口径,照 get_project 先例):
+    """duplicates scan/status/clean 三端点共同守门(同口径,照 get_project 先例):
 
     存在且未删(已删对所有人 404 深隐藏,F6.4)→ can_view(系统 admin 直通,
     public 项目免 check)→ 非系统 admin 还须持组织级 duplicate_cleaner 组开关
@@ -1593,38 +1621,115 @@ async def _load_duplicate_cleanable_project(
         raise HTTPException(403, "no permission to clean project duplicates")
 
 
-@router.post("/{project_id}/duplicates/scan", response_model=DuplicateScanOut)
+@router.post("/{project_id}/duplicates/scan", response_model=DuplicateScanStartOut)
 async def scan_project_duplicates(
     project_id: uuid.UUID,
     request: Request,
     db: AsyncSession = Depends(get_db),
     permissions: PermissionsService = Depends(get_permissions),
-    presign: PresignService = Depends(get_presign),
     audit: AuditService = Depends(get_audit),
     user: CurrentUser = Depends(get_current_user),
     is_system_admin: bool = Depends(get_is_system_admin),
     ctx: dict[str, Any] = Depends(get_request_context),
-) -> DuplicateScanOut:
-    """检测整个项目重复文件(方案 §5.6):size 预过滤 + 懒计算 SHA-256 回写
-    content_hash 缓存(有副作用故用 POST);返回重复组明细供弹窗预览。
-    非 admin 自动排除敏感目录(统计与明细一并,零泄露)。"""
+) -> DuplicateScanStartOut:
+    """入队异步检测作业(ms-worker arq job run_duplicate_scan_job,方案 §4.2.1):
+    哈希计算与防重入锁 ms:dup_lock:{id} 均在 job 内,本端点亚秒返回 job_id
+    供前端轮询 GET /duplicates/scan/status/{job_id}。
+    入队成功即写占位 running 状态键 ms:dup_scan:{job_id}(与 worker 初始值
+    同形,P0-1 启动竞态):worker 被 arq 拉起(poll_delay 0.5s)+抢锁首写之前
+    有窗口,不占位则前端首轮轮询撞 not_found 误报「已过期」并停轮询;
+    redis 缺失/写失败静默降级(redis 异常不阻断入队,同路由降级口径)。"""
+    await _load_duplicate_cleanable_project(
+        db, permissions, audit, user, project_id,
+        is_system_admin=is_system_admin, ctx=ctx,
+    )
+
+    arq_pool = getattr(request.app.state, "arq_pool", None)
+    if arq_pool is None:
+        raise HTTPException(503, "后台任务队列不可用")
+    try:
+        job = await arq_pool.enqueue_job(
+            "run_duplicate_scan_job",
+            project_id=str(project_id),
+            is_system_admin=is_system_admin,
+            actor_user_id=str(user.id),
+        )
+    except Exception as e:
+        log.warning("dup scan enqueue fail project=%s: %s", project_id, e)
+        raise HTTPException(503, "后台任务队列不可用") from e
+    if job is None:
+        raise HTTPException(503, "后台任务队列不可用")
+
+    # 占位 running 键(P0-1 启动竞态):值形状与 worker 初始 running 完全一致
+    # (§4.1),worker 起跑后原样覆盖为真实进度;best-effort,失败不回滚入队
+    redis: Redis[Any] | None = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            await redis.set(
+                f"ms:dup_scan:{job.job_id}",
+                json.dumps({"state": "running", "progress": {"hashed": 0, "total": 0}}),
+                ex=3600,
+            )
+        except Exception as e:
+            log.warning("dup scan placeholder write fail job=%s: %s", job.job_id, e)
+
+    return DuplicateScanStartOut(job_id=job.job_id)
+
+
+@router.get(
+    "/{project_id}/duplicates/scan/status/{job_id}",
+    response_model=DuplicateScanStatusOut,
+)
+async def get_duplicate_scan_status(
+    project_id: uuid.UUID,
+    job_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    permissions: PermissionsService = Depends(get_permissions),
+    audit: AuditService = Depends(get_audit),
+    user: CurrentUser = Depends(get_current_user),
+    is_system_admin: bool = Depends(get_is_system_admin),
+    ctx: dict[str, Any] = Depends(get_request_context),
+) -> DuplicateScanStatusOut:
+    """轮询检测作业状态(方案 §4.2.2):读 Redis `ms:dup_scan:{job_id}` 透传
+    running/done/failed 的进度与结果;键缺失/TTL 过期(3600s)→ not_found。
+    降级分流(P2-3):redis 读异常(瞬时故障,作业可能仍在跑)同按 not_found
+    返回,前端 15s 宽限期继续轮询等自愈;仅键存在但 JSON/字段损坏 →
+    failed("状态损坏")。"""
     await _load_duplicate_cleanable_project(
         db, permissions, audit, user, project_id,
         is_system_admin=is_system_admin, ctx=ctx,
     )
 
     redis: Redis[Any] | None = getattr(request.app.state, "redis", None)
-    token = await _acquire_dup_lock(redis, project_id)
-    if token is None:
-        raise HTTPException(409, _DUP_LOCK_CONFLICT)
+    if redis is None:
+        return DuplicateScanStatusOut(state="not_found")
+    # 读键单独一个 try(P2-3):redis I/O 异常 ≠ 状态损坏,按 not_found 宽限轮询
     try:
-        result = await duplicate_cleanup.scan_project_duplicates(
-            db, presign, project_id, is_system_admin=is_system_admin,
+        raw = await redis.get(f"ms:dup_scan:{job_id}")
+    except Exception as e:
+        log.warning("dup scan status redis fail job=%s: %s", job_id, e)
+        return DuplicateScanStatusOut(state="not_found")
+    if raw is None:
+        return DuplicateScanStatusOut(state="not_found")
+    # 解析映射单独一个 try:键在但 JSON/字段校验坏 → failed("状态损坏")
+    try:
+        data = json.loads(raw)
+        state = str(data.get("state") or "")
+        if state not in ("running", "done", "failed"):
+            return DuplicateScanStatusOut(state="failed", error="状态损坏")
+        progress: DuplicateScanProgress | None = None
+        if isinstance(data.get("progress"), dict):
+            progress = DuplicateScanProgress.model_validate(data["progress"])
+        result: DuplicateScanOut | None = None
+        if data.get("result") is not None:
+            result = DuplicateScanOut.model_validate(data["result"])
+        return DuplicateScanStatusOut(
+            state=state, progress=progress, result=result, error=data.get("error"),
         )
-    finally:
-        await _release_dup_lock(redis, project_id, token)
-
-    return DuplicateScanOut.model_validate(result)
+    except Exception as e:
+        log.warning("dup scan status decode fail job=%s: %s", job_id, e)
+        return DuplicateScanStatusOut(state="failed", error="状态损坏")
 
 
 @router.post("/{project_id}/duplicates/clean", response_model=DuplicateCleanOut)
